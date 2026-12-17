@@ -355,7 +355,7 @@ impl StorageDb {
                 if enabled_opt.is_some() || ms_opt.is_some() {
                     Some(
                         TrackFadeConfig {
-                            enabled: enabled_opt.unwrap_or(true),
+                            enabled: enabled_opt.unwrap_or_default(),
                             duration_ms: ms_opt.unwrap_or(DEFAULT_TRACK_FADE_MS),
                         }
                         .sanitized(),
@@ -1959,6 +1959,19 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_fades_are_opt_in_and_remembered() {
+        let db = StorageDb::open_in_memory().unwrap();
+        assert!(!db.load_preferences().unwrap().track_fade.unwrap_or_default().enabled);
+        db.set_setting(KEY_TRACK_FADE_MS, "300").unwrap();
+        let mut config = db.load_preferences().unwrap().track_fade.unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.duration_ms, 300);
+        config.enabled = true;
+        db.save_track_fade_config(config).unwrap();
+        assert_eq!(db.load_preferences().unwrap().track_fade, Some(config));
+    }
 
     #[test]
     fn settings_and_device_identity_roundtrip() {

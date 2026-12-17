@@ -556,18 +556,19 @@ export function SettingsModal() {
                 )}
               </div>
 
-              {/* 音乐渐进渐出（Fade-in / Fade-out） */}
+              {/* 曲间淡入淡出（Fade-in / Fade-out） */}
               <div className="loudness-section">
                 <div className="audio-toggle-row">
                   <div className="audio-toggle-copy">
-                    <div className="audio-field-label">音乐渐进渐出</div>
+                    <div className="audio-field-label">曲间淡入淡出</div>
                     <p className="audio-field-desc">
-                      曲尾平滑收尾、切歌柔滑淡出与微渐入，配合硬件缓冲排空防止吞开头和吞结尾
+                      开启后，切歌和自动连播时上一首淡出，下一首淡入。播放和暂停始终平滑过渡。
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
+                    aria-label="曲间淡入淡出"
                     aria-checked={trackFade.enabled}
                     className={`ios-switch ${trackFade.enabled ? "checked" : ""}`}
                     onClick={() =>
@@ -586,7 +587,7 @@ export function SettingsModal() {
                     <div
                       className="proxy-mode-segment"
                       role="radiogroup"
-                      aria-label="音乐渐进渐出过渡时长"
+                      aria-label="曲间淡入淡出过渡时长"
                     >
                       {TRACK_FADE_PRESETS.map((preset) => {
                         const active = Math.abs(trackFade.durationMs - preset.durationMs) <= 150;

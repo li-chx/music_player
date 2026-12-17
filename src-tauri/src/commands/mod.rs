@@ -163,7 +163,7 @@ pub async fn player_toggle_like_track(
     Ok(state.toggle_like_track_summary(track, &app).await)
 }
 
-/// 标记当前播放歌曲为“不喜欢”（写入永久屏蔽清单 + -10.0 负反馈 + 平滑淡出切下一首 + 5秒可撤销 Toast）
+/// 标记当前播放歌曲为“不喜欢”（写入永久屏蔽清单 + -10.0 负反馈 + 切下一首 + 5秒可撤销 Toast）
 #[tauri::command]
 pub fn player_dislike_current(app: AppHandle, state: State<'_, AppState>) -> AppSnapshot {
     state.dislike_current_track(&app)

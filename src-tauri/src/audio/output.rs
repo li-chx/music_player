@@ -48,7 +48,7 @@ pub struct TrackFadeConfig {
 impl Default for TrackFadeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             duration_ms: DEFAULT_TRACK_FADE_MS,
         }
     }
@@ -131,6 +131,8 @@ pub struct AudioRtShared {
     pub outro_fade_start_ms: AtomicU64,
     pub outro_fade_end_ms: AtomicU64,
     pub generation: AtomicU64,
+    /// 回调清空旧帧后确认代次，解码线程收到确认后才写入新曲。
+    cleared_generation: AtomicU64,
     pub played_frames: AtomicU64,
     /// 当前曲目真实累计播放帧数（暂停不计入，Seek 拖动不重置/不虚增，仅在切歌或停止时清零）
     pub cumulative_listened_frames: AtomicU64,
@@ -160,6 +162,7 @@ impl AudioRtShared {
             outro_fade_start_ms: AtomicU64::new(0),
             outro_fade_end_ms: AtomicU64::new(0),
             generation: AtomicU64::new(1),
+            cleared_generation: AtomicU64::new(1),
             played_frames: AtomicU64::new(0),
             cumulative_listened_frames: AtomicU64::new(0),
             decoder_eof: AtomicBool::new(false),
@@ -227,6 +230,8 @@ impl AudioRtShared {
 
     pub fn request_pause(&self, fade_ms: u32) {
         self.fade_duration_ms.store(fade_ms, Ordering::Release);
+        // 解码线程可能立即检查是否需要等待，不能等到下一次回调才标记淡出。
+        self.is_fading_out.store(true, Ordering::Release);
         self.gate_target.store(GATE_PAUSED, Ordering::Release);
         self.is_playing.store(false, Ordering::Release);
         self.gate_seq.fetch_add(1, Ordering::AcqRel);
@@ -254,6 +259,10 @@ impl AudioRtShared {
 
     pub fn bump_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn pcm_ready(&self) -> bool {
+        self.cleared_generation.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)
     }
 
     pub fn reset_playback_counters(&self) {
@@ -313,6 +322,8 @@ impl RtRenderKernel {
     ) -> Self {
         let sr = sample_rate.max(8_000);
         let initial_gen = shared.generation.load(Ordering::Acquire);
+        // 新建输出流使用全新的空缓冲区，不需要等待清空。
+        shared.cleared_generation.store(initial_gen, Ordering::Release);
         let initial_vol = shared.volume();
         let initial_norm = if shared.is_loudness_norm_enabled() {
             shared.target_norm_gain()
@@ -474,6 +485,7 @@ impl RtRenderKernel {
             self.observed_generation = gen;
             // Seek 或切歌时立即清空环形缓冲中的残留旧帧，并将包络归零后平滑淡入新帧
             self.pcm_cons.clear();
+            self.shared.cleared_generation.store(gen, Ordering::Release);
             self.envelope_gain = 0.0;
             self.phase = EnvelopePhase::Paused;
             self.eof_drain_frames = 0;
@@ -493,6 +505,12 @@ impl RtRenderKernel {
         }
 
         self.sync_gate_transition();
+
+        // 读取代次与门控之间可能再次切歌，不能用新曲增益输出上一曲的帧。
+        if self.shared.generation.load(Ordering::Acquire) != gen {
+            out.fill(0.0);
+            return;
+        }
 
         let target_vol = self.shared.volume();
         let vol_step = self.volume_step_per_frame;
@@ -548,9 +566,8 @@ impl RtRenderKernel {
             }
 
             let is_fading_out = self.phase == EnvelopePhase::FadingOut;
-            self.advance_envelope_frame();
-
             if self.pcm_cons.occupied_len() >= STEREO_CHANNELS {
+                self.advance_envelope_frame();
                 self.eof_drain_frames = 0;
                 let outro_gain = if outro_active {
                     let pos_ms = seek_offset_ms
@@ -597,8 +614,10 @@ impl RtRenderKernel {
             } else {
                 frame[0] = 0.0;
                 frame[1] = 0.0;
-                // 仅在正常播放/渐强阶段且 ringbuf 彻底播空后再额外排空 ~200ms 硬件缓冲，绝不吞结尾
-                if !is_fading_out && self.shared.decoder_eof.load(Ordering::Acquire) {
+                // 暂无音频时冻结淡入，淡出仍须按时结束。自然播完后为硬件预留排空时间。
+                if is_fading_out {
+                    self.advance_envelope_frame();
+                } else if self.shared.decoder_eof.load(Ordering::Acquire) {
                     self.eof_drain_frames = self.eof_drain_frames.saturating_add(1);
                     if self.eof_drain_frames >= self.eof_drain_target_frames {
                         self.shared.playback_finished.store(true, Ordering::Release);
@@ -1271,6 +1290,42 @@ mod tests {
         let (spec_prod, _spec_cons) = HeapRb::<f32>::new(1024).split();
         let kernel = RtRenderKernel::new(shared.clone(), pcm_cons, spec_prod, sr);
         (shared, pcm_prod, kernel)
+    }
+
+    #[test]
+    fn track_change_preserves_first_frame_at_user_volume() {
+        let (shared, mut prod, mut kernel) = make_test_kernel(48_000);
+        shared.set_volume(0.5);
+        shared.request_play(FADE_IN_PLAY_MS);
+        prod.push_slice(&vec![1.0; 30_000]);
+        kernel.render_stereo_f32(&mut vec![0.0; 24_000]);
+
+        shared.request_hard_stop();
+        shared.bump_generation();
+        assert!(!shared.pcm_ready());
+        shared.request_play(0);
+        let mut out = [0.0; 4];
+        kernel.render_stereo_f32(&mut out);
+        assert!(shared.pcm_ready());
+        assert_eq!(out, [0.0; 4], "old track must be discarded");
+        prod.push_slice(&[0.75, -0.25, -0.5, 1.0]);
+        kernel.render_stereo_f32(&mut out);
+        assert_eq!(out, [0.375, -0.125, -0.25, 0.5]);
+    }
+
+    #[test]
+    fn empty_buffer_does_not_consume_play_fade_but_allows_pause_to_finish() {
+        let (shared, mut prod, mut kernel) = make_test_kernel(10_000);
+        shared.request_play(FADE_IN_PLAY_MS);
+        kernel.render_stereo_f32(&mut vec![0.0; 6_000]);
+        prod.push_slice(&vec![1.0; 2_500]);
+        let mut out = vec![0.0; 2_500];
+        kernel.render_stereo_f32(&mut out);
+        assert!(out[0] < 0.001);
+        assert!((out[2499] - 0.5).abs() < 0.001);
+        shared.request_pause(FADE_OUT_PAUSE_MS);
+        kernel.render_stereo_f32(&mut vec![0.0; 6_000]);
+        assert_eq!(kernel.phase, EnvelopePhase::Paused);
     }
 
     #[test]

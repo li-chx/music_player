@@ -73,7 +73,7 @@ const DEFAULT_LOUDNESS_NORM: LoudnessNormConfig = {
 };
 
 const DEFAULT_TRACK_FADE: TrackFadeConfig = {
-  enabled: true,
+  enabled: false,
   durationMs: 1_000,
 };
 

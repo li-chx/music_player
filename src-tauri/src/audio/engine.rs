@@ -102,6 +102,29 @@ impl Default for AudioPipelineInfo {
     }
 }
 
+/// 从用户操作处传到解码线程，避免在线歌曲缓冲期间的临时停止被误判为首次播放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackTransition {
+    StartStop,
+    TrackChange,
+}
+
+impl PlaybackTransition {
+    fn fade_in_ms(self, config: TrackFadeConfig) -> u32 {
+        match self {
+            Self::StartStop => FADE_IN_PLAY_MS,
+            Self::TrackChange => config.intro_fade_ms(),
+        }
+    }
+
+    fn fade_out_ms(self, config: TrackFadeConfig) -> u32 {
+        match self {
+            Self::StartStop => FADE_OUT_PAUSE_MS,
+            Self::TrackChange => config.switch_fade_out_ms(),
+        }
+    }
+}
+
 pub enum EngineCommand {
     LoadAndPlay {
         source: AudioSource,
@@ -110,12 +133,16 @@ pub enum EngineCommand {
         start_ms: u64,
         seq: u64,
         official_loudness: Option<(f32, f32)>,
-        fade_out_previous: bool,
+        transition: PlaybackTransition,
     },
     Play,
     Pause,
     Seek {
         position_ms: u64,
+        seq: u64,
+        seek_gen: u64,
+    },
+    RestartTrack {
         seq: u64,
         seek_gen: u64,
     },
@@ -130,6 +157,7 @@ pub enum EngineCommand {
     },
     ResetEngine,
     Stop {
+        transition: PlaybackTransition,
         seq: u64,
     },
     Shutdown,
@@ -296,7 +324,7 @@ impl AudioEngineHandle {
         start_playing: bool,
         start_ms: u64,
         official_loudness: Option<(f32, f32)>,
-        fade_out_previous: bool,
+        transition: PlaybackTransition,
     ) -> u64 {
         // 第一时间同步取消旧的渐进式音频源并唤醒 Condvar，彻底打断可能阻塞在 probe/read 的旧任务
         self.cancel_active_progressive();
@@ -316,7 +344,7 @@ impl AudioEngineHandle {
             start_ms,
             seq,
             official_loudness,
-            fade_out_previous,
+            transition,
         });
         seq
     }
@@ -340,6 +368,13 @@ impl AudioEngineHandle {
             seek_gen,
         });
         seq
+    }
+
+    /// “上一首”触发重播时只发一条命令，避免后续 Play 覆盖曲首的音量策略。
+    pub fn restart_track(&self) {
+        let seek_gen = self.bump_active_progressive_seek_gen();
+        let seq = self.timing.begin_pending(0);
+        let _ = self.cmd_tx.send(EngineCommand::RestartTrack { seq, seek_gen });
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -388,20 +423,15 @@ impl AudioEngineHandle {
         let _ = self.cmd_tx.send(EngineCommand::ResetEngine);
     }
 
-    /// 手动切歌/不喜欢时触发短促余弦渐弱，消除直接硬切带来的突兀截断感
-    pub fn fade_out_for_switch(&self, fade_ms: u32) {
-        self.rt_shared.request_pause(fade_ms.clamp(120, 300));
-    }
-
     /// 读取当前曲目真实累计收听毫秒数（暂停不累加、Seek 拖动不虚增，适用于后台托盘行为追踪）
     pub fn live_listened_ms(&self) -> u64 {
         self.rt_shared.cumulative_listened_ms()
     }
 
-    pub fn stop(&self) -> u64 {
+    pub fn stop(&self, transition: PlaybackTransition) -> u64 {
         self.cancel_active_progressive();
         let seq = self.timing.begin_pending(0);
-        let _ = self.cmd_tx.send(EngineCommand::Stop { seq });
+        let _ = self.cmd_tx.send(EngineCommand::Stop { transition, seq });
         seq
     }
 
@@ -724,22 +754,23 @@ impl EngineContext {
         start_ms: u64,
         seq: u64,
         official_loudness: Option<(f32, f32)>,
-        fade_out_previous: bool,
+        transition: PlaybackTransition,
         cmd_rx: &Receiver<EngineCommand>,
     ) {
-        // 手动切歌时对旧曲执行短促余弦渐弱（180~240ms）；若旧曲已自然播完 EOF 排空则跳过重复等待
-        if fade_out_previous
+        // 解码已结束时，环形缓冲中可能还有数百毫秒的音乐。实际排空后才跳过淡出。
+        if transition == PlaybackTransition::TrackChange
             && self.track_fade_config.enabled
-            && self.active_playing
-            && !self.eof_flushed
-            && self.output.is_some()
+            && (self.active_playing || self.rt_shared.is_fading_out.load(Ordering::Acquire))
+            && self.output.as_ref().is_some_and(|out| out.pcm_prod.occupied_len() >= 2)
         {
             let fade_ms = self.track_fade_config.switch_fade_out_ms();
             if fade_ms > 0 {
                 if !self.rt_shared.is_fading_out.load(Ordering::Acquire) {
                     self.rt_shared.request_pause(fade_ms);
                 }
-                let deadline = Instant::now() + Duration::from_millis(u64::from(fade_ms) + 25);
+                // 有些 ALSA 设备每 100ms 才回调一次。为最后一批帧留出时间，
+                // 正常完成淡出或收到新指令时立即结束等待。
+                let deadline = Instant::now() + Duration::from_millis(u64::from(fade_ms) + 150);
                 while self.rt_shared.is_fading_out.load(Ordering::Acquire)
                     && Instant::now() < deadline
                     && cmd_rx.is_empty()
@@ -882,7 +913,7 @@ impl EngineContext {
         self.active_playing = start_playing;
         if start_playing {
             self.rt_shared
-                .request_play(self.track_fade_config.intro_fade_ms());
+                .request_play(transition.fade_in_ms(self.track_fade_config));
         } else {
             self.rt_shared.request_hard_stop();
         }
@@ -981,7 +1012,7 @@ impl EngineContext {
         }
     }
 
-    fn handle_seek(&mut self, target_ms: u64, seq: u64, seek_gen: u64) {
+    fn handle_seek(&mut self, target_ms: u64, seq: u64, seek_gen: u64, restart: bool) {
         self.sync_current_progressive_seek_gen(Some(seek_gen));
 
         if self.decoder.is_none() {
@@ -990,7 +1021,7 @@ impl EngineContext {
             return;
         }
 
-        if self.active_playing {
+        if self.active_playing || restart {
             self.ensure_output_healthy("seek", true);
         }
 
@@ -1025,13 +1056,18 @@ impl EngineContext {
                 }
                 // 严格原子顺序：
                 // 1) 先清 decoder_eof / playback_finished / played_frames 并同步新偏移（Seek 无需 120ms 静音预热）；
-                // 2) 再显式设置门控目标（Playing -> 50ms 短促渐强，Paused -> 硬静音，绝不卡在 FadingOut）；
+                // 2) 再设置门控目标，保留曲中跳转的短暂渐强与曲首重播的独立策略；
                 // 3) 最后递增 generation，让音频回调无论处于播放/渐弱/暂停态都无条件清空 ringbuf。
                 self.rt_shared.reset_playback_counters();
                 self.rt_shared.set_seek_offset_ms(actual_ms);
                 self.rt_shared.set_lead_in_ms(0);
+                self.active_playing |= restart;
                 if self.active_playing {
-                    self.rt_shared.request_play(FADE_IN_SEEK_MS);
+                    self.rt_shared.request_play(if target_ms == 0 {
+                        self.track_fade_config.intro_fade_ms()
+                    } else {
+                        FADE_IN_SEEK_MS
+                    });
                 } else {
                     self.rt_shared.request_hard_stop();
                 }
@@ -1074,14 +1110,20 @@ impl EngineContext {
         }
     }
 
-    fn handle_stop(&mut self, seq: u64) {
+    fn handle_stop(&mut self, transition: PlaybackTransition, seq: u64) {
         self.active_playing = false;
-        self.rt_shared.request_hard_stop();
+        let fade_ms = transition.fade_out_ms(self.track_fade_config);
+        if fade_ms > 0 {
+            // 使用已缓冲的音频淡出，下次载入新曲时再清空剩余帧。
+            self.rt_shared.request_pause(fade_ms);
+        } else {
+            self.rt_shared.request_hard_stop();
+            self.rt_shared.bump_generation();
+        }
         self.rt_shared.set_outro_fade_window(0, 0);
         self.rt_shared.set_seek_offset_ms(0);
         self.rt_shared.reset_playback_counters();
         self.rt_shared.reset_cumulative_listened();
-        self.rt_shared.bump_generation();
         self.timing.finish_pending(seq, 0);
         self.pending_push.clear();
         self.pending_offset = 0;
@@ -1105,6 +1147,10 @@ impl EngineContext {
 
     /// 推入尽可能多的已解码/重采样 PCM 到无锁环形缓冲；返回 true 表示缓冲仍有空间可继续解码
     fn pump_audio_chunk(&mut self) -> bool {
+        // 等待实时回调确认上一曲的帧已清空时，主循环仍可处理连续切歌。
+        if !self.rt_shared.pcm_ready() {
+            return false;
+        }
         let Some(output) = &mut self.output else {
             return false;
         };
@@ -1430,7 +1476,7 @@ fn run_decoder_engine_loop(
                     start_ms,
                     seq,
                     official_loudness,
-                    fade_out_previous,
+                    transition,
                 } => ctx.handle_load_and_play(
                     source,
                     track_id,
@@ -1438,7 +1484,7 @@ fn run_decoder_engine_loop(
                     start_ms,
                     seq,
                     official_loudness,
-                    fade_out_previous,
+                    transition,
                     &cmd_rx,
                 ),
                 EngineCommand::Play => {
@@ -1460,7 +1506,10 @@ fn run_decoder_engine_loop(
                     let (final_pos, final_seq, final_gen, next_cmd) =
                         coalesce_queued_seeks(position_ms, seq, seek_gen, &cmd_rx, &ctx.rt_shared);
                     queued_cmd = next_cmd;
-                    ctx.handle_seek(final_pos, final_seq, final_gen);
+                    ctx.handle_seek(final_pos, final_seq, final_gen, false);
+                }
+                EngineCommand::RestartTrack { seq, seek_gen } => {
+                    ctx.handle_seek(0, seq, seek_gen, true);
                 }
                 EngineCommand::SetVolume(vol) => ctx.rt_shared.set_volume(vol),
                 EngineCommand::SetOutputConfig(cfg) => {
@@ -1495,7 +1544,7 @@ fn run_decoder_engine_loop(
                     ctx.last_watchdog_rebuild = Some(Instant::now());
                     ctx.force_reopen_output(true);
                 }
-                EngineCommand::Stop { seq } => ctx.handle_stop(seq),
+                EngineCommand::Stop { transition, seq } => ctx.handle_stop(transition, seq),
                 EngineCommand::Shutdown => break,
             }
             continue;
@@ -1646,6 +1695,29 @@ fn run_telemetry_fft_loop(
 mod tests {
     use super::*;
     use crate::audio::output::RtRenderKernel;
+
+    #[test]
+    fn track_fade_setting_is_independent_of_play_and_pause() {
+        let off = TrackFadeConfig::default();
+        let change = PlaybackTransition::TrackChange;
+        let transport = PlaybackTransition::StartStop;
+        assert_eq!(change.fade_in_ms(off), 0);
+        assert_eq!(change.fade_out_ms(off), 0);
+        assert_eq!(off.outro_fade_ms(), 0);
+        for duration_ms in [300, 1_000, 2_000] {
+            let on = TrackFadeConfig {
+                enabled: true,
+                duration_ms,
+            };
+            assert_eq!(change.fade_in_ms(on), on.intro_fade_ms());
+            assert_eq!(change.fade_out_ms(on), on.switch_fade_out_ms());
+            assert_eq!(on.outro_fade_ms(), duration_ms);
+            for config in [off, on] {
+                assert_eq!(transport.fade_in_ms(config), FADE_IN_PLAY_MS);
+                assert_eq!(transport.fade_out_ms(config), FADE_OUT_PAUSE_MS);
+            }
+        }
+    }
 
     #[test]
     fn coalesces_burst_seeks_while_preserving_volume_and_following_command() {

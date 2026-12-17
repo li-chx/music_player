@@ -24,7 +24,9 @@ use crate::api::media::{
 use crate::api::radio::{
     fetch_radio_tracks, report_official_dislike_best_effort, RoamFetchContext,
 };
-use crate::audio::engine::{AudioEngineHandle, AudioOutputConfig, AudioPipelineInfo};
+use crate::audio::engine::{
+    AudioEngineHandle, AudioOutputConfig, AudioPipelineInfo, PlaybackTransition,
+};
 use crate::audio::loudness::{official_gain_to_lufs, LoudnessNormConfig};
 use crate::audio::metadata::ParsedLocalTrack;
 use crate::audio::output::{AudioDeviceInfo, TrackFadeConfig};
@@ -669,6 +671,15 @@ impl InnerAppState {
 
     fn current_track(&self) -> Option<&TrackSummary> {
         self.current_index.and_then(|idx| self.queue.get(idx))
+    }
+
+    /// 空闲时首次点歌属于启动，已有歌曲（包括暂停中）时点歌属于切换。
+    fn selection_transition(&self) -> PlaybackTransition {
+        if self.status == PlayerStatus::Playing || self.loaded_track_id.is_some() {
+            PlaybackTransition::TrackChange
+        } else {
+            PlaybackTransition::StartStop
+        }
     }
 
     fn current_duration_ms(&self) -> u64 {
@@ -2043,6 +2054,17 @@ impl AppState {
         }
     }
 
+    fn switch_track(&self, app: &AppHandle, track: TrackSummary, auto_skip_budget: u8) {
+        self.dispatch_track_playback(
+            app,
+            track,
+            None,
+            auto_skip_budget,
+            false,
+            PlaybackTransition::TrackChange,
+        );
+    }
+
     /// 统一曲目起播调度：本地/内建即时起播；在线曲目先查完整缓存秒开，未命中启动渐进式“边听边存”
     #[allow(clippy::too_many_arguments)]
     fn dispatch_track_playback(
@@ -2052,7 +2074,7 @@ impl AppState {
         seek_to_ms: Option<u64>,
         auto_skip_budget: u8,
         notify_quality_downgrade: bool,
-        smooth_fade_out: bool,
+        transition: PlaybackTransition,
     ) {
         let token = self.playback_request_token.fetch_add(1, Ordering::AcqRel) + 1;
         {
@@ -2078,18 +2100,12 @@ impl AppState {
         // 切歌时并行预取封面主色调与 QRC/LRC 逐字歌词（切音质重放同曲目时不重复闪烁）
         self.trigger_track_visuals_and_lyric(app, track.clone(), true);
 
-        let track_fade_cfg = self
-            .inner
-            .read()
-            .expect("AppState RwLock poisoned")
-            .track_fade;
         let official_loudness = track.volume_gain.map(|gain| {
             (
                 official_gain_to_lufs(gain),
                 track.volume_peak.unwrap_or(0.95),
             )
         });
-        let should_fade_out_prev = smooth_fade_out || track_fade_cfg.enabled;
 
         // 若在线曲目来自精简列表且缺少官方 `volume` 响度或高潮起始点 `chorus_start_ms`，
         // 后台非阻塞调用 `CgiGetTrackInfo` 补全并即时更新当前曲目状态与精准官方响度
@@ -2117,7 +2133,7 @@ impl AppState {
                         true,
                         start_ms,
                         official_loudness,
-                        should_fade_out_prev,
+                        transition,
                     );
                 }
             }
@@ -2132,7 +2148,7 @@ impl AppState {
                     true,
                     start_ms,
                     official_loudness,
-                    should_fade_out_prev,
+                    transition,
                 );
             }
             TrackSourceKind::Online => {
@@ -2152,7 +2168,7 @@ impl AppState {
                             true,
                             start_ms,
                             official_loudness,
-                            should_fade_out_prev,
+                            transition,
                         );
                         self.mark_track_playback_meta(&track.id, requested_quality, true, app);
                         return;
@@ -2165,17 +2181,7 @@ impl AppState {
                     guard.loaded_track_id = None;
                     guard.position_ms = start_ms;
                 }
-                // 开启切歌渐进渐出或主动“不喜欢”时，立即对旧曲触发短促柔滑余弦渐弱（与新曲网络解析并行，零额外延迟）
-                if should_fade_out_prev {
-                    let fade_ms = if track_fade_cfg.enabled {
-                        track_fade_cfg.switch_fade_out_ms()
-                    } else {
-                        180
-                    };
-                    engine.fade_out_for_switch(fade_ms);
-                } else {
-                    engine.stop();
-                }
+                engine.stop(PlaybackTransition::TrackChange);
 
                 let app_handle = app.clone();
                 let state = self.clone();
@@ -2188,6 +2194,7 @@ impl AppState {
                             token,
                             auto_skip_budget,
                             notify_quality_downgrade,
+                            transition,
                         )
                         .await;
                 });
@@ -2273,6 +2280,7 @@ impl AppState {
         token: u64,
         auto_skip_budget: u8,
         notify_quality_downgrade: bool,
+        transition: PlaybackTransition,
     ) {
         let is_stale = || {
             self.playback_request_token.load(Ordering::Acquire) != token || self.is_quitting()
@@ -2314,7 +2322,7 @@ impl AppState {
                 guard.status == PlayerStatus::Playing,
                 guard.position_ms,
                 official_loudness,
-                false,
+                transition,
             );
             drop(guard);
             self.mark_track_playback_meta(&track.id, quality, cached, &app);
@@ -2572,7 +2580,14 @@ impl AppState {
 
         match action {
             ToggleAction::Dispatch(track, resume) => {
-                self.dispatch_track_playback(app, *track, resume, 3, false, false)
+                self.dispatch_track_playback(
+                    app,
+                    *track,
+                    resume,
+                    3,
+                    false,
+                    PlaybackTransition::StartStop,
+                )
             }
             ToggleAction::Resume => {
                 if let Some(engine) = self.engine() {
@@ -2624,14 +2639,16 @@ impl AppState {
 
     /// 显式停止并归零进度（供 SMTC `Stop` 媒体键回调调用）
     pub fn stop_playback(&self, app: &AppHandle) -> AppSnapshot {
+        self.playback_request_token.fetch_add(1, Ordering::AcqRel);
+        self.autoplay_on_refill_ready.store(false, Ordering::Release);
         {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             guard.status = PlayerStatus::Stopped;
             guard.position_ms = 0;
+            guard.loaded_track_id = None;
         }
         if let Some(engine) = self.engine() {
-            engine.pause();
-            engine.seek(0);
+            engine.stop(PlaybackTransition::StartStop);
         }
         let snapshot = self.emit_state_changed(app);
         self.emit_current_tick(app);
@@ -2641,9 +2658,10 @@ impl AppState {
     pub fn play_track_by_id(&self, track_id: &str, app: &AppHandle) -> AppSnapshot {
         let _ = self.settle_current_track_feedback(false, false);
 
-        let to_play = {
+        let (to_play, transition) = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
-            if let Some(idx) = guard.queue.iter().position(|t| t.id == track_id) {
+            let transition = guard.selection_transition();
+            let track = if let Some(idx) = guard.queue.iter().position(|t| t.id == track_id) {
                 if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
                     guard.select_manual_shuffle(idx);
                 }
@@ -2667,11 +2685,12 @@ impl AppState {
                 Some(local)
             } else {
                 None
-            }
+            };
+            (track, transition)
         };
 
         if let Some(track) = to_play {
-            self.dispatch_track_playback(app, track, None, 3, false, false);
+            self.dispatch_track_playback(app, track, None, 3, false, transition);
             self.maybe_trigger_radio_refill(app);
         }
 
@@ -2707,8 +2726,9 @@ impl AppState {
         let _ = self.settle_current_track_feedback(false, false);
         self.record_roam_tracks(&tracks);
 
-        let selected = {
+        let (selected, transition) = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            let transition = guard.selection_transition();
             let liked_mids = guard.liked_song_mids.clone();
             for t in &mut tracks {
                 if let Some(ref mid) = t.song_mid {
@@ -2727,10 +2747,10 @@ impl AppState {
                 radio_id,
                 radio_name: radio_name.clone(),
             });
-            chosen
+            (chosen, transition)
         };
 
-        self.dispatch_track_playback(app, selected, None, 3, false, false);
+        self.dispatch_track_playback(app, selected, None, 3, false, transition);
         self.maybe_trigger_radio_refill(app);
         let snapshot = self.emit_state_changed(app);
         self.emit_current_tick(app);
@@ -2877,7 +2897,7 @@ impl AppState {
 
                 let dispatch = if should_autoplay
                     && added > 0
-                    && guard.status != PlayerStatus::Playing
+                    && guard.status == PlayerStatus::Paused
                 {
                     let chosen = guard.queue[first_new_index].clone();
                     guard.current_index = Some(first_new_index);
@@ -2898,7 +2918,7 @@ impl AppState {
                     avoid_artists.len()
                 );
                 if let Some(track) = auto_dispatch {
-                    state.dispatch_track_playback(&app_handle, track, None, 3, false, false);
+                    state.switch_track(&app_handle, track, 3);
                 }
                 state.emit_state_changed(&app_handle);
                 state.emit_current_tick(&app_handle);
@@ -2907,7 +2927,7 @@ impl AppState {
     }
 
     /// 主动“不喜欢 / 不感兴趣”当前歌曲（支持托盘后台触发）：
-    /// 1) 写入永久屏蔽清单与 -10.0 强负反馈；2) 异步尽力上报官方负反馈；3) 移出队列并柔滑淡出切下一首；
+    /// 1) 写入永久屏蔽清单与 -10.0 强负反馈；2) 异步尽力上报官方负反馈；3) 移出队列并切下一首；
     /// 4) 若连续负反馈 >= 2 立刻触发连跳换风；5) 弹出带“撤销”按钮的 5 秒轻盈 Toast。
     pub fn dislike_current_track(&self, app: &AppHandle) -> AppSnapshot {
         let listened_ms = self.engine().map(|e| e.live_listened_ms()).unwrap_or(0);
@@ -3049,18 +3069,18 @@ impl AppState {
 
         match next_action {
             DislikeNext::Dispatch(next_track) => {
-                self.dispatch_track_playback(app, *next_track, None, 3, false, true);
+                self.switch_track(app, *next_track, 3);
                 self.maybe_trigger_radio_refill(app);
             }
             DislikeNext::PivotOnly => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch(180);
+                    engine.stop(PlaybackTransition::TrackChange);
                 }
                 self.trigger_radio_pivot_refill(app, true);
             }
             DislikeNext::None => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch(180);
+                    engine.stop(PlaybackTransition::StartStop);
                 }
             }
         }
@@ -3261,7 +3281,10 @@ impl AppState {
                 }
 
                 // 若用户快速连点撞到了队尾，立即顺延起播刚追加的新批次首曲
-                let dispatch = if should_autoplay && added > 0 {
+                let dispatch = if should_autoplay
+                    && added > 0
+                    && guard.status == PlayerStatus::Paused
+                {
                     let chosen = guard.queue[first_new_index].clone();
                     guard.current_index = Some(first_new_index);
                     guard.position_ms = 0;
@@ -3291,7 +3314,7 @@ impl AppState {
                     session.radio_id, session.radio_name, appended, new_len
                 );
                 if let Some(track) = auto_dispatch {
-                    state.dispatch_track_playback(&app_handle, track, None, 3, false, false);
+                    state.switch_track(&app_handle, track, 3);
                 }
                 state.emit_state_changed(&app_handle);
                 state.emit_current_tick(&app_handle);
@@ -3312,8 +3335,9 @@ impl AppState {
         let target_idx = start_index.min(tracks.len() - 1);
         let _ = self.settle_current_track_feedback(false, false);
 
-        let selected = {
+        let (selected, transition) = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            let transition = guard.selection_transition();
             let liked_mids = guard.liked_song_mids.clone();
             let local_liked = guard.local_liked_ids.clone();
             for t in &mut tracks {
@@ -3350,10 +3374,10 @@ impl AppState {
             guard.loaded_track_id = Some(chosen.id.clone());
             guard.consecutive_negative_count = 0;
             guard.active_radio = None;
-            chosen
+            (chosen, transition)
         };
 
-        self.dispatch_track_playback(app, selected, None, 3, false, false);
+        self.dispatch_track_playback(app, selected, None, 3, false, transition);
         let snapshot = self.emit_state_changed(app);
         self.emit_current_tick(app);
         snapshot
@@ -3521,7 +3545,7 @@ impl AppState {
         match action {
             NextAction::Dispatch(track) => {
                 self.autoplay_on_refill_ready.store(false, Ordering::Release);
-                self.dispatch_track_playback(app, *track, None, skip_budget, false, false);
+                self.switch_track(app, *track, skip_budget);
                 if should_pivot {
                     self.trigger_radio_pivot_refill(app, false);
                 } else {
@@ -3530,7 +3554,7 @@ impl AppState {
             }
             NextAction::FetchAndAdvanceRadio => {
                 if let Some(engine) = self.engine() {
-                    engine.fade_out_for_switch(180);
+                    engine.stop(PlaybackTransition::TrackChange);
                 }
                 self.autoplay_on_refill_ready.store(true, Ordering::Release);
                 if should_pivot {
@@ -3589,7 +3613,7 @@ impl AppState {
                             PrevAction::Dispatch(Box::new(track))
                         }
                         None => {
-                            // 位于洗牌表最开头（shuffle_pos == 0）：回到当前曲目 0ms 重播，绝不跳去随机新歌
+                            // 洗牌表首项从头重播。刚启动时引擎可能尚未载入当前曲目。
                             guard.position_ms = 0;
                             guard.status = PlayerStatus::Playing;
                             if guard.loaded_track_id.is_some() {
@@ -3616,13 +3640,12 @@ impl AppState {
         match action {
             PrevAction::SeekStart => {
                 if let Some(engine) = self.engine() {
-                    engine.seek(0);
-                    engine.play();
+                    engine.restart_track();
                 }
             }
             PrevAction::Dispatch(track) => {
                 let _ = self.settle_current_track_feedback(false, false);
-                self.dispatch_track_playback(app, *track, None, 3, false, false)
+                self.switch_track(app, *track, 3)
             }
             PrevAction::None => {}
         }
@@ -3739,7 +3762,14 @@ impl AppState {
         }
 
         if let Some((track, live_pos)) = reload_online {
-            self.dispatch_track_playback(app, track, Some(live_pos), 1, true, false);
+            self.dispatch_track_playback(
+                app,
+                track,
+                Some(live_pos),
+                1,
+                true,
+                PlaybackTransition::TrackChange,
+            );
         }
 
         self.emit_state_changed(app)
@@ -4378,6 +4408,20 @@ pub fn advance_next_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_music_only_fades_in_when_starting_from_idle() {
+        let mut state = InnerAppState::new();
+        assert_eq!(state.selection_transition(), PlaybackTransition::StartStop);
+        state.loaded_track_id = Some(BUILTIN_TEST_TRACK_ID.to_string());
+        state.status = PlayerStatus::Playing;
+        assert_eq!(state.selection_transition(), PlaybackTransition::TrackChange);
+        state.status = PlayerStatus::Paused;
+        assert_eq!(state.selection_transition(), PlaybackTransition::TrackChange);
+        state.loaded_track_id = None;
+        state.status = PlayerStatus::Stopped;
+        assert_eq!(state.selection_transition(), PlaybackTransition::StartStop);
+    }
 
     #[test]
     fn radio_mode_advances_strictly_linearly_across_30_nexts_in_shuffle_and_repeat_all() {
