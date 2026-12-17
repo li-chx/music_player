@@ -1,3 +1,5 @@
+mod playback;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
@@ -731,6 +733,15 @@ impl InnerAppState {
         }
     }
 
+    fn live_position(&self, engine: Option<&AudioEngineHandle>) -> (Option<u64>, u64) {
+        let Some(engine) = engine else { return (None, 0) };
+        if self.loaded_track_id.is_none() || self.status == PlayerStatus::Stopped {
+            return (None, engine.current_position_seq());
+        }
+        let (pos, seq) = engine.live_position_with_seq();
+        (Some(pos), seq)
+    }
+
     fn snapshot(
         &self,
         live_pos_ms: Option<u64>,
@@ -798,6 +809,7 @@ pub struct AppState {
     inner: Arc<RwLock<InnerAppState>>,
     engine: Arc<RwLock<Option<AudioEngineHandle>>>,
     storage: Arc<RwLock<Option<StorageDb>>>,
+    playback_checkpoint: Arc<Mutex<playback::Checkpoint>>,
     is_quitting: Arc<AtomicBool>,
     is_creating_window: Arc<AtomicBool>,
     is_minimized_low_mem: Arc<AtomicBool>,
@@ -839,6 +851,7 @@ impl AppState {
             inner: Arc::new(RwLock::new(InnerAppState::new())),
             engine: Arc::new(RwLock::new(None)),
             storage: Arc::new(RwLock::new(None)),
+            playback_checkpoint: Arc::new(Mutex::new(playback::Checkpoint::default())),
             is_quitting: Arc::new(AtomicBool::new(false)),
             is_creating_window: Arc::new(AtomicBool::new(false)),
             is_minimized_low_mem: Arc::new(AtomicBool::new(false)),
@@ -1291,10 +1304,6 @@ impl AppState {
                 guard.queue.push(track);
             }
         }
-        if guard.play_mode == PlayMode::Shuffle && guard.active_radio.is_none() {
-            let anchor = guard.current_index;
-            guard.rebuild_shuffle(anchor, None);
-        }
 
         if let Some(record) = saved_cred {
             guard.auth_record = Some(record);
@@ -1307,6 +1316,17 @@ impl AppState {
             guard.playlist_memberships = db.load_all_playlist_memberships().unwrap_or_default();
             guard.radio_feedback_stats = db.load_radio_feedback_stats().unwrap_or_default();
             guard.roam_seen_mids = db.load_radio_seen_mids().unwrap_or_default();
+            if let Err(err) = guard.restore_playback(&db) {
+                eprintln!("[playback] cannot restore playback session: {err}");
+            }
+        }
+        // 兼容没有洗牌历史的旧版断点。必须在恢复实际队列后再构造洗牌表。
+        if guard.play_mode == PlayMode::Shuffle
+            && guard.active_radio.is_none()
+            && !guard.shuffle.is_valid(guard.queue.len(), guard.current_index)
+        {
+            let anchor = guard.current_index;
+            guard.rebuild_shuffle(anchor, None);
         }
     }
 
@@ -1774,16 +1794,7 @@ impl AppState {
             .unwrap_or_default();
 
         let guard = self.inner.read().expect("AppState RwLock poisoned");
-        let (live_pos, seq) = if let Some(ref eng) = engine {
-            if guard.loaded_track_id.is_some() {
-                let (pos, s) = eng.live_position_with_seq();
-                (Some(pos), s)
-            } else {
-                (None, eng.current_position_seq())
-            }
-        } else {
-            (None, 0)
-        };
+        let (live_pos, seq) = guard.live_position(engine.as_ref());
         guard.snapshot(live_pos, seq, pipeline)
     }
 
@@ -1815,7 +1826,9 @@ impl AppState {
 
     pub fn sync_live_position(&self, position_ms: u64) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.position_ms = position_ms;
+            if guard.loaded_track_id.is_some() && guard.status == PlayerStatus::Playing {
+                guard.position_ms = position_ms;
+            }
         }
     }
 
@@ -1893,6 +1906,7 @@ impl AppState {
 
     pub fn mark_quitting(&self) {
         self.is_quitting.store(true, Ordering::SeqCst);
+        self.checkpoint_playback(true);
         self.playback_request_token.fetch_add(1, Ordering::AcqRel);
         self.visual_lyric_token.fetch_add(1, Ordering::AcqRel);
         if let Some(engine) = self.engine() {
@@ -1952,6 +1966,9 @@ impl AppState {
     }
 
     pub fn emit_state_changed(&self, app: &AppHandle) -> AppSnapshot {
+        if !self.is_quitting() {
+            self.checkpoint_playback(false);
+        }
         let snapshot = self.snapshot();
         crate::platform::tray::sync_tray_state(app, &snapshot);
 
@@ -2090,6 +2107,7 @@ impl AppState {
             }
         }
 
+        let start_ms = seek_to_ms.unwrap_or(0);
         match track.source_kind {
             TrackSourceKind::Local => {
                 if let Some(path) = track.file_path {
@@ -2097,12 +2115,10 @@ impl AppState {
                         AudioSource::LocalFile(PathBuf::from(path)),
                         track.id,
                         true,
+                        start_ms,
                         official_loudness,
                         should_fade_out_prev,
                     );
-                    if let Some(ms) = seek_to_ms {
-                        engine.seek(ms);
-                    }
                 }
             }
             TrackSourceKind::Builtin => {
@@ -2110,10 +2126,14 @@ impl AppState {
                     duration_secs: ((track.duration_ms / 1_000) as u32).max(24),
                     sample_rate: track.sample_rate.unwrap_or(48_000),
                 };
-                engine.load_and_play(source, track.id, true, official_loudness, should_fade_out_prev);
-                if let Some(ms) = seek_to_ms {
-                    engine.seek(ms);
-                }
+                engine.load_and_play(
+                    source,
+                    track.id,
+                    true,
+                    start_ms,
+                    official_loudness,
+                    should_fade_out_prev,
+                );
             }
             TrackSourceKind::Online => {
                 let requested_quality = self
@@ -2126,21 +2146,25 @@ impl AppState {
                 if let (Some(ref song_mid), Some(db)) = (&track.song_mid, self.storage()) {
                     let key = audio_cache_key(song_mid, requested_quality);
                     if let Ok(Some(cached_path)) = db.get_valid_audio_cache_path(&key) {
-                        self.mark_track_playback_meta(&track.id, requested_quality, true, app);
                         engine.load_and_play(
                             AudioSource::LocalFile(PathBuf::from(cached_path)),
-                            track.id,
+                            track.id.clone(),
                             true,
+                            start_ms,
                             official_loudness,
                             should_fade_out_prev,
                         );
-                        if let Some(ms) = seek_to_ms {
-                            engine.seek(ms);
-                        }
+                        self.mark_track_playback_meta(&track.id, requested_quality, true, app);
                         return;
                     }
                 }
 
+                // 等待网络时引擎还没有本曲的解码器，进度以队列中的位置为准。
+                {
+                    let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+                    guard.loaded_track_id = None;
+                    guard.position_ms = start_ms;
+                }
                 // 开启切歌渐进渐出或主动“不喜欢”时，立即对旧曲触发短促柔滑余弦渐弱（与新曲网络解析并行，零额外延迟）
                 if should_fade_out_prev {
                     let fade_ms = if track_fade_cfg.enabled {
@@ -2152,9 +2176,6 @@ impl AppState {
                 } else {
                     engine.stop();
                 }
-                if let Some(ms) = seek_to_ms {
-                    engine.seek(ms);
-                }
 
                 let app_handle = app.clone();
                 let state = self.clone();
@@ -2164,7 +2185,6 @@ impl AppState {
                             app_handle,
                             track,
                             requested_quality,
-                            seek_to_ms,
                             token,
                             auto_skip_budget,
                             notify_quality_downgrade,
@@ -2250,7 +2270,6 @@ impl AppState {
         app: AppHandle,
         track: TrackSummary,
         requested_quality: QualityLevel,
-        seek_to_ms: Option<u64>,
         token: u64,
         auto_skip_budget: u8,
         notify_quality_downgrade: bool,
@@ -2274,6 +2293,31 @@ impl AppState {
         };
         let Some(engine) = self.engine() else {
             return;
+        };
+
+        // 解析链接或等待下载期间，用户可能已暂停、跳转或切歌。
+        let start_source = |source, quality, cached| {
+            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+            if is_stale() || guard.status == PlayerStatus::Stopped {
+                return;
+            }
+            let Some(current) = guard.current_track().filter(|t| t.id == track.id) else {
+                return;
+            };
+            let official_loudness = current.volume_gain.map(|gain| {
+                (official_gain_to_lufs(gain), current.volume_peak.unwrap_or(0.95))
+            });
+            guard.loaded_track_id = Some(track.id.clone());
+            engine.load_and_play(
+                source,
+                track.id.clone(),
+                guard.status == PlayerStatus::Playing,
+                guard.position_ms,
+                official_loudness,
+                false,
+            );
+            drop(guard);
+            self.mark_track_playback_meta(&track.id, quality, cached, &app);
         };
 
         let mut cred = self.current_credential();
@@ -2347,28 +2391,15 @@ impl AppState {
             return;
         }
 
-        let official_loudness = track.volume_gain.map(|gain| {
-            (
-                official_gain_to_lufs(gain),
-                track.volume_peak.unwrap_or(0.95),
-            )
-        });
-
         // 若最高可用候选音质本地已命中完整缓存，零流量秒开
         if let Some(top_cand) = candidates.first() {
             let actual_key = audio_cache_key(&song_mid, top_cand.actual_quality);
             if let Ok(Some(cached_path)) = storage.get_valid_audio_cache_path(&actual_key) {
-                self.mark_track_playback_meta(&track.id, top_cand.actual_quality, true, &app);
-                engine.load_and_play(
+                start_source(
                     AudioSource::LocalFile(PathBuf::from(cached_path)),
-                    track.id,
+                    top_cand.actual_quality,
                     true,
-                    official_loudness,
-                    false,
                 );
-                if let Some(ms) = seek_to_ms {
-                    engine.seek(ms);
-                }
                 return;
             }
         }
@@ -2394,17 +2425,11 @@ impl AppState {
         let actual_key = audio_cache_key(&song_mid, resolved.actual_quality);
         if let Ok(Some(cached_path)) = storage.get_valid_audio_cache_path(&actual_key) {
             drop(open_resp);
-            self.mark_track_playback_meta(&track.id, resolved.actual_quality, true, &app);
-            engine.load_and_play(
+            start_source(
                 AudioSource::LocalFile(PathBuf::from(cached_path)),
-                track.id,
+                resolved.actual_quality,
                 true,
-                official_loudness,
-                false,
             );
-            if let Some(ms) = seek_to_ms {
-                engine.seek(ms);
-            }
             return;
         }
 
@@ -2425,6 +2450,7 @@ impl AppState {
             Err(err) => {
                 if !is_stale() {
                     self.emit_toast(&app, "error", format!("创建音频缓冲失败：{err}"));
+                    self.skip_or_pause_after_unplayable(&app, 0);
                 }
                 return;
             }
@@ -2445,11 +2471,7 @@ impl AppState {
 
         if !ready {
             self.emit_toast(&app, "warning", format!("《{}》网络缓冲中断，请稍后重试", track.title));
-            {
-                let mut guard = self.inner.write().expect("AppState RwLock poisoned");
-                guard.status = PlayerStatus::Paused;
-            }
-            self.emit_state_changed(&app);
+            self.skip_or_pause_after_unplayable(&app, 0);
             return;
         }
 
@@ -2466,35 +2488,22 @@ impl AppState {
             );
         }
 
-        self.mark_track_playback_meta(&track.id, resolved.actual_quality, false, &app);
-        engine.load_and_play(
-            AudioSource::ProgressiveCache(handle),
-            track.id,
-            true,
-            official_loudness,
-            false,
-        );
-        if let Some(ms) = seek_to_ms {
-            engine.seek(ms);
-        }
+        start_source(AudioSource::ProgressiveCache(handle), resolved.actual_quality, false);
     }
 
     fn skip_or_pause_after_unplayable(&self, app: &AppHandle, auto_skip_budget: u8) {
-        let queue_len = self
-            .inner
-            .read()
-            .expect("AppState RwLock poisoned")
-            .queue
-            .len();
-        if auto_skip_budget > 0 && queue_len > 1 {
-            self.next_track_with_budget(app, true, auto_skip_budget - 1);
-        } else {
-            {
-                let mut guard = self.inner.write().expect("AppState RwLock poisoned");
-                guard.status = PlayerStatus::Paused;
-            }
-            self.emit_state_changed(app);
+        let mut guard = self.inner.write().expect("AppState RwLock poisoned");
+        if guard.status != PlayerStatus::Playing {
+            return;
         }
+        if auto_skip_budget > 0 && guard.queue.len() > 1 {
+            drop(guard);
+            self.next_track_with_budget(app, true, auto_skip_budget - 1);
+            return;
+        }
+        guard.status = PlayerStatus::Paused;
+        drop(guard);
+        self.emit_state_changed(app);
     }
 
     fn mark_track_playback_meta(
@@ -2519,12 +2528,12 @@ impl AppState {
     pub fn toggle_play(&self, app: &AppHandle) -> AppSnapshot {
         enum ToggleAction {
             None,
-            Dispatch(Box<TrackSummary>),
+            Dispatch(Box<TrackSummary>, Option<u64>),
             Resume,
             Pause,
         }
 
-        let live_pos = self.engine().map(|e| e.live_position_ms());
+        let engine = self.engine();
         let action = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             if guard.queue.is_empty() {
@@ -2538,7 +2547,7 @@ impl AppState {
                 match guard.status {
                     PlayerStatus::Playing => {
                         guard.status = PlayerStatus::Paused;
-                        if let Some(pos) = live_pos {
+                        if let (Some(pos), _) = guard.live_position(engine.as_ref()) {
                             guard.position_ms = pos;
                         }
                         ToggleAction::Pause
@@ -2550,8 +2559,8 @@ impl AppState {
                                 ToggleAction::Resume
                             } else {
                                 guard.loaded_track_id = Some(track.id.clone());
-                                guard.position_ms = 0;
-                                ToggleAction::Dispatch(Box::new(track))
+                                let resume = (guard.position_ms > 0).then_some(guard.position_ms);
+                                ToggleAction::Dispatch(Box::new(track), resume)
                             }
                         } else {
                             ToggleAction::None
@@ -2562,8 +2571,8 @@ impl AppState {
         };
 
         match action {
-            ToggleAction::Dispatch(track) => {
-                self.dispatch_track_playback(app, *track, None, 3, false, false)
+            ToggleAction::Dispatch(track, resume) => {
+                self.dispatch_track_playback(app, *track, resume, 3, false, false)
             }
             ToggleAction::Resume => {
                 if let Some(engine) = self.engine() {
@@ -3583,7 +3592,13 @@ impl AppState {
                             // 位于洗牌表最开头（shuffle_pos == 0）：回到当前曲目 0ms 重播，绝不跳去随机新歌
                             guard.position_ms = 0;
                             guard.status = PlayerStatus::Playing;
-                            PrevAction::SeekStart
+                            if guard.loaded_track_id.is_some() {
+                                PrevAction::SeekStart
+                            } else {
+                                let track = guard.queue[current].clone();
+                                guard.loaded_track_id = Some(track.id.clone());
+                                PrevAction::Dispatch(Box::new(track))
+                            }
                         }
                     }
                 } else {
@@ -3622,7 +3637,7 @@ impl AppState {
     }
 
     pub fn seek(&self, position_ms: u64, app: &AppHandle) -> SeekResult {
-        let (target_ms, need_dispatch) = {
+        let (target_ms, loaded) = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             let duration = guard.current_duration_ms();
             let clamped = if duration > 0 {
@@ -3631,28 +3646,20 @@ impl AppState {
                 position_ms
             };
             guard.position_ms = clamped;
-            let need = if let Some(track) = guard.current_track().cloned() {
-                if guard.loaded_track_id.as_deref() != Some(track.id.as_str()) {
-                    guard.loaded_track_id = Some(track.id.clone());
-                    Some(track)
-                } else {
-                    None
-                }
+            let loaded = guard.current_track().is_some_and(|t| {
+                guard.loaded_track_id.as_ref() == Some(&t.id)
+            });
+            (clamped, loaded)
+        };
+
+        // 启动后尚未播放时，拖动进度条只修改续播位置。
+        let seq = self.engine().map_or(0, |engine| {
+            if loaded {
+                engine.seek(target_ms)
             } else {
-                None
-            };
-            (clamped, need)
-        };
-
-        if let Some(track) = need_dispatch {
-            self.dispatch_track_playback(app, track, Some(target_ms), 1, false, false);
-        }
-
-        let seq = if let Some(engine) = self.engine() {
-            engine.seek(target_ms)
-        } else {
-            0
-        };
+                engine.current_position_seq()
+            }
+        });
 
         let snapshot = self.emit_state_changed(app);
         if let Some(mc) = app.try_state::<MediaControlsHandle>() {
@@ -3708,7 +3715,7 @@ impl AppState {
 
     /// 切换音质：若当前正在播放在线歌曲，立即记住当前进度并按新音质无缝原位续播
     pub fn set_quality(&self, quality: QualityLevel, app: &AppHandle) -> AppSnapshot {
-        let live_pos = self.engine().map(|e| e.live_position_ms()).unwrap_or(0);
+        let engine = self.engine();
         let reload_online = {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
             let changed = guard.quality != quality;
@@ -3718,6 +3725,10 @@ impl AppState {
                     .current_track()
                     .filter(|t| t.source_kind == TrackSourceKind::Online)
                     .cloned()
+                    .map(|track| {
+                        let (pos, _) = guard.live_position(engine.as_ref());
+                        (track, pos.unwrap_or(guard.position_ms))
+                    })
             } else {
                 None
             }
@@ -3727,7 +3738,7 @@ impl AppState {
             let _ = db.save_quality(quality);
         }
 
-        if let Some(track) = reload_online {
+        if let Some((track, live_pos)) = reload_online {
             self.dispatch_track_playback(app, track, Some(live_pos), 1, true, false);
         }
 

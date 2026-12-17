@@ -9,7 +9,7 @@ export function QueueDrawer() {
   const isOpen = useAppStore((s) => s.queueDrawerOpen);
   const nowPlayingOpen = useAppStore((s) => s.nowPlayingOpen);
   const queue = useAppStore((s) => s.queue);
-  const currentTrackId = useAppStore((s) => s.currentTrackId);
+  const currentIndex = useAppStore((s) => s.currentIndex);
   const likedSongMids = useAppStore((s) => s.likedSongMids);
   const status = useAppStore((s) => s.status);
   const playMode = useAppStore((s) => s.playMode);
@@ -53,13 +53,13 @@ export function QueueDrawer() {
         </div>
 
         <div className="queue-list">
-          {queue.map((track) => {
-            const isCurrent = track.id === currentTrackId;
+          {queue.map((track, index) => {
+            const isCurrent = index === currentIndex;
             const isPlaying = isCurrent && status === "playing";
             const isLiked = track.songMid ? likedMidSet.has(track.songMid) : track.liked;
             return (
               <div
-                key={track.id}
+                key={`${track.id}-${index}`}
                 role="button"
                 tabIndex={0}
                 className={`queue-item ${isCurrent ? "active" : ""}`}

@@ -21,9 +21,12 @@ use crate::storage::db::StorageDb;
 use crate::storage::downloader::DownloadManager;
 
 /// 统一优雅退出全链路（托盘“退出”与 `app_quit` 共用）：
-/// 标记退出 -> 停止扫码/下载并清理临时缓冲 -> 释放音频输出引擎（含 WASAPI 独占句柄）
+/// 保存播放状态并释放音频引擎 -> 停止扫码/下载并清理临时缓冲
 /// -> 清空并停止 SMTC 常驻线程 -> SQLite WAL 截断刷盘 -> 销毁主窗口并退出进程。
 pub fn perform_graceful_shutdown(app: &AppHandle) {
+    // 在取消下载和清理缓冲前保存最后的播放位置。
+    app.state::<AppState>().mark_quitting();
+
     if let Some(qr_mgr) = app.try_state::<QrAuthManager>() {
         qr_mgr.cancel_active(None);
     }
@@ -33,9 +36,6 @@ pub fn perform_graceful_shutdown(app: &AppHandle) {
     if let Some(storage) = app.try_state::<StorageDb>() {
         cleanup_orphan_audio_files(storage.inner());
     }
-
-    let state = app.state::<AppState>();
-    state.mark_quitting();
 
     if let Some(hotkeys) = app.try_state::<GlobalHotkeyManager>() {
         hotkeys.shutdown();

@@ -209,17 +209,25 @@ impl StorageDb {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.set_settings(&[(key, value)])
+    }
+
+    /// 多个相互依赖的设置在同一事务内更新，避免中途退出时只保存了一半。
+    pub(crate) fn set_settings(&self, settings: &[(&str, &str)]) -> Result<(), String> {
         let now = unix_timestamp_secs();
         self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO app_settings (key, value, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET
-                   value = excluded.value,
-                   updated_at = excluded.updated_at",
-                params![key, value, now],
-            )?;
-            Ok(())
+            let tx = conn.unchecked_transaction()?;
+            for (key, value) in settings {
+                tx.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                       value = excluded.value,
+                       updated_at = excluded.updated_at",
+                    params![key, value, now],
+                )?;
+            }
+            tx.commit()
         })
     }
 

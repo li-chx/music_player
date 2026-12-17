@@ -107,6 +107,7 @@ pub enum EngineCommand {
         source: AudioSource,
         track_id: String,
         start_playing: bool,
+        start_ms: u64,
         seq: u64,
         official_loudness: Option<(f32, f32)>,
         fade_out_previous: bool,
@@ -139,7 +140,7 @@ struct SharedTiming {
     position_seq: AtomicU64,
     /// 挂起标记：命令已受理但解码线程尚未完成 Seek/Load 重置期间为 true
     pending_active: AtomicBool,
-    /// 挂起期间稳定对外呈现的目标进度（Seek 为目标毫秒，LoadAndPlay 为 0）
+    /// 挂起期间稳定对外呈现的目标进度（含重新加载曲目时的续播位置）
     pending_position_ms: AtomicU64,
     seek_offset_ms: AtomicU64,
     duration_ms: AtomicU64,
@@ -293,6 +294,7 @@ impl AudioEngineHandle {
         source: AudioSource,
         track_id: String,
         start_playing: bool,
+        start_ms: u64,
         official_loudness: Option<(f32, f32)>,
         fade_out_previous: bool,
     ) -> u64 {
@@ -304,12 +306,14 @@ impl AudioEngineHandle {
             }
         }
 
-        // 切歌指令发出瞬间同步递增 seq 并预置进度为 0，杜绝闪现上一首旧进度
-        let seq = self.timing.begin_pending(0);
+        // 不用上一首的时长限制新曲目的续播位置。
+        self.timing.duration_ms.store(0, Ordering::Release);
+        let seq = self.timing.begin_pending(start_ms);
         let _ = self.cmd_tx.send(EngineCommand::LoadAndPlay {
             source,
             track_id,
             start_playing,
+            start_ms,
             seq,
             official_loudness,
             fade_out_previous,
@@ -717,6 +721,7 @@ impl EngineContext {
         source: AudioSource,
         track_id: String,
         start_playing: bool,
+        start_ms: u64,
         seq: u64,
         official_loudness: Option<(f32, f32)>,
         fade_out_previous: bool,
@@ -764,13 +769,13 @@ impl EngineContext {
         // 若该渐进式源在入队后已被更新的切歌指令取消，直接安全跳过不阻塞
         if let AudioSource::ProgressiveCache(ref h) = source {
             if h.cancelled.load(Ordering::Acquire) {
-                self.timing.finish_pending(seq, 0);
+                self.timing.finish_pending(seq, start_ms);
                 return;
             }
             h.sync_active_seek_to_latest();
         }
 
-        let (decoder, info) = match ActiveDecoder::open(&source) {
+        let (mut decoder, info) = match ActiveDecoder::open(&source) {
             Ok(ok) => ok,
             Err(err) => {
                 let was_cancelled = matches!(
@@ -781,7 +786,7 @@ impl EngineContext {
                 self.resampler = None;
                 self.current_source = None;
                 self.active_playing = false;
-                self.timing.finish_pending(seq, 0);
+                self.timing.finish_pending(seq, start_ms);
                 if !was_cancelled {
                     self.record_error(err);
                 }
@@ -794,7 +799,7 @@ impl EngineContext {
             self.resampler = None;
             self.current_source = None;
             self.active_playing = false;
-            self.timing.finish_pending(seq, 0);
+            self.timing.finish_pending(seq, start_ms);
             self.record_error(err);
             return;
         }
@@ -812,16 +817,25 @@ impl EngineContext {
                 self.resampler = None;
                 self.current_source = None;
                 self.active_playing = false;
-                self.timing.finish_pending(seq, 0);
+                self.timing.finish_pending(seq, start_ms);
                 self.record_error(err);
                 return;
             }
         };
 
+        // 解码第一帧前定位，避免紧跟 Load 的 Seek 打断渐进流打开或短暂播放曲首。
+        let actual_ms = if start_ms > 0 {
+            decoder.seek(start_ms).unwrap_or_else(|err| {
+                eprintln!("[audio] resume seek failed: {err}");
+                0
+            })
+        } else {
+            0
+        };
         self.timing
             .duration_ms
             .store(info.duration_ms, Ordering::Release);
-        self.timing.finish_pending(seq, 0);
+        self.timing.finish_pending(seq, actual_ms);
 
         // 若解码器得知更精确的曲目时长（例如部分无 tag 的 WAV/FLAC），同步回 AppState
         if info.duration_ms > 0 {
@@ -862,7 +876,7 @@ impl EngineContext {
         self.current_track_id = Some(track_id);
         self.apply_loudness_for_current_state(false);
         self.update_outro_fade_window();
-        self.rt_shared.set_seek_offset_ms(0);
+        self.rt_shared.set_seek_offset_ms(actual_ms);
         // 新曲起播前预置 ~120ms 静音前导帧，避免 DAC/蓝牙唤醒吞掉歌曲第一个鼓点或第一个字
         self.rt_shared.set_lead_in_ms(TRACK_LEAD_IN_SILENCE_MS);
         self.active_playing = start_playing;
@@ -1413,6 +1427,7 @@ fn run_decoder_engine_loop(
                     source,
                     track_id,
                     start_playing,
+                    start_ms,
                     seq,
                     official_loudness,
                     fade_out_previous,
@@ -1420,6 +1435,7 @@ fn run_decoder_engine_loop(
                     source,
                     track_id,
                     start_playing,
+                    start_ms,
                     seq,
                     official_loudness,
                     fade_out_previous,
@@ -1509,6 +1525,7 @@ fn run_telemetry_fft_loop(
     let mut sample_drain = vec![0.0f32; 2048];
     let mut last_tick_emit = Instant::now();
     let mut last_smtc_sync = Instant::now();
+    let mut last_checkpoint = Instant::now();
     let mut spectrum_active_in_ui = false;
 
     loop {
@@ -1530,6 +1547,11 @@ fn run_telemetry_fft_loop(
 
         // 低频校准 SMTC 时间轴进度（每 8 秒一次，无论主窗口是否销毁均保持系统媒体面板时间准确）
         let is_playing = rt_shared.is_playing.load(Ordering::Acquire);
+        // 主窗口销毁后也定期保存。写库在遥测线程完成，不阻塞实时音频回调。
+        if is_playing && last_checkpoint.elapsed() >= Duration::from_secs(5) {
+            last_checkpoint = Instant::now();
+            state.checkpoint_playback(true);
+        }
         if is_playing && last_smtc_sync.elapsed() >= Duration::from_secs(8) {
             last_smtc_sync = Instant::now();
             let duration_ms = timing.duration_ms.load(Ordering::Acquire);
