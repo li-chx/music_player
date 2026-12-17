@@ -1,4 +1,4 @@
-//! 系统级媒体控制与物理媒体键模块（Windows SMTC）。
+//! 系统级媒体控制与物理媒体键模块（Windows SMTC / Linux MPRIS）。
 //!
 //! 关键架构原则：
 //! - 在 Windows 上创建一条专用极轻量后台 Win32 消息线程与纯隐藏顶层 `HWND`，
@@ -7,6 +7,8 @@
 //!   依然 100% 持续在线可用；
 //! - 退出程序时显式清空元数据、释放事件回调并销毁隐藏窗口线程，绝不残留系统“幽灵卡片”。
 
+#[cfg(target_os = "linux")]
+mod linux_mpris;
 #[cfg(target_os = "windows")]
 mod windows_smtc;
 
@@ -17,10 +19,10 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use tauri::AppHandle;
 
 use crate::api::client::{detect_image_mime, QqMusicClient};
-use crate::core::state::{PlayerStatus, TrackSummary};
+use crate::core::state::{AppSnapshot, TrackSummary};
 use crate::storage::db::StorageDb;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtcTrackMeta {
     pub track_id: String,
     pub title: String,
@@ -30,22 +32,43 @@ pub struct SmtcTrackMeta {
     pub cover_path: Option<PathBuf>,
 }
 
-/// 跨平台系统级媒体控制句柄（Windows 上桥接至专用隐藏 `HWND` 的 WinRT SMTC 线程）
+impl SmtcTrackMeta {
+    pub fn new(track: &TrackSummary, cover_path: Option<PathBuf>) -> Self {
+        Self {
+            track_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration_ms: track.duration_ms,
+            cover_path,
+        }
+    }
+}
+
+/// 系统媒体控制与主窗口生命周期解耦，关闭到托盘后仍然有效。
 #[derive(Clone)]
 pub struct MediaControlsHandle {
+    #[cfg(target_os = "linux")]
+    inner: linux_mpris::MprisHandle,
     #[cfg(target_os = "windows")]
     inner: windows_smtc::WindowsSmtcHandle,
 }
 
 impl MediaControlsHandle {
     pub fn start(app: AppHandle) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: linux_mpris::MprisHandle::start(app),
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             Self {
                 inner: windows_smtc::WindowsSmtcHandle::start(app),
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = app;
             Self {}
@@ -53,32 +76,32 @@ impl MediaControlsHandle {
     }
 
     pub fn update_track(&self, meta: SmtcTrackMeta) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.inner.update_track(meta);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = meta;
     }
 
     pub fn update_cover(&self, track_id: String, cover_path: PathBuf) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.inner.update_cover(track_id, cover_path);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = (track_id, cover_path);
     }
 
-    pub fn update_playback(
-        &self,
-        status: PlayerStatus,
-        position_ms: u64,
-        duration_ms: u64,
-        can_prev: bool,
-        can_next: bool,
-    ) {
+    pub fn update_playback(&self, snapshot: &AppSnapshot) {
+        #[cfg(target_os = "linux")]
+        self.inner.update_playback(snapshot);
         #[cfg(target_os = "windows")]
-        self.inner
-            .update_playback(status, position_ms, duration_ms, can_prev, can_next);
-        #[cfg(not(target_os = "windows"))]
-        let _ = (status, position_ms, duration_ms, can_prev, can_next);
+        self.inner.update_playback(
+            snapshot.status,
+            snapshot.position_ms,
+            snapshot.duration_ms,
+            !snapshot.queue.is_empty(),
+            !snapshot.queue.is_empty(),
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = snapshot;
     }
 
     pub fn update_timeline(&self, position_ms: u64, duration_ms: u64) {
@@ -88,8 +111,14 @@ impl MediaControlsHandle {
         let _ = (position_ms, duration_ms);
     }
 
+    pub fn seeked(&self, position_ms: u64, duration_ms: u64) {
+        self.update_timeline(position_ms, duration_ms);
+        #[cfg(target_os = "linux")]
+        self.inner.seeked(position_ms);
+    }
+
     pub fn shutdown(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.inner.shutdown();
     }
 }

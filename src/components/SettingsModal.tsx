@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   FolderOpen,
   Globe,
   HardDrive,
@@ -14,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 
-import { backendBridge, isTauriRuntime } from "../services/bridge";
+import { backendBridge, isLinuxDesktop, isTauriRuntime } from "../services/bridge";
 import { useAppStore } from "../stores/useAppStore";
 import type {
   AudioPipelineInfo,
@@ -23,6 +24,7 @@ import type {
   GlobalHotkeyStatus,
   NetworkProxyMode,
 } from "../types/protocol";
+import { isReservedShortcut, keyboardEventToAccelerator } from "../utils/keyboard";
 
 type SettingsTabId = "audio" | "hotkeys" | "network";
 
@@ -38,6 +40,56 @@ const TRACK_FADE_PRESETS: ReadonlyArray<{ durationMs: number; label: string }> =
   { durationMs: 2_000, label: "舒缓 2000ms" },
 ];
 
+const hotkeyTitle = isLinuxDesktop ? "自定义窗口快捷键" : "全局快捷键";
+
+const mediaCommands = [
+  ["播放/暂停", "play-pause"],
+  ["上一首", "previous"],
+  ["下一首", "next"],
+];
+
+function LinuxMediaKeys() {
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const copyCommand = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      pushToast("success", "已复制播放控制命令", 1800);
+    } catch {
+      pushToast("info", "请选中命令后按 Ctrl + C 复制", 2600);
+    }
+  };
+
+  return (
+    <details className="media-commands">
+      <summary className="audio-field-desc">如何自定义后台快捷键？</summary>
+      <p className="audio-field-desc">
+        安装 playerctl 后，在桌面环境的快捷键设置中将以下命令绑定到所需的组合键。
+      </p>
+      <div className="hotkey-status-list" role="list" aria-label="媒体控制命令">
+        {mediaCommands.map(([label, action]) => {
+          const command = `playerctl -p qqmusic_lite ${action}`;
+          return (
+            <div className="hotkey-status-row media-command-row" role="listitem" key={action}>
+              <span className="hotkey-action-label">{label}</span>
+              <code>{command}</code>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                title={`复制${label}命令`}
+                aria-label={`复制${label}命令`}
+                onClick={() => void copyCommand(command)}
+              >
+                <Copy size={13} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 function formatHotkeyStatusLabel(status: GlobalHotkeyStatus): string {
   switch (status) {
     case "active":
@@ -47,54 +99,6 @@ function formatHotkeyStatusLabel(status: GlobalHotkeyStatus): string {
     case "disabled":
       return "已关闭";
   }
-}
-
-function keyboardEventToAccelerator(event: KeyboardEvent): string | null {
-  if (
-    event.key === "Control" ||
-    event.key === "Shift" ||
-    event.key === "Alt" ||
-    event.key === "Meta"
-  ) {
-    return null;
-  }
-
-  let primary: string | null = null;
-  if (/^F([1-9]|1[0-2])$/.test(event.code)) {
-    primary = event.code;
-  } else if (
-    event.code === "ArrowLeft" ||
-    event.code === "ArrowRight" ||
-    event.code === "ArrowUp" ||
-    event.code === "ArrowDown" ||
-    event.code === "Space" ||
-    event.code === "Home" ||
-    event.code === "End" ||
-    event.code === "PageUp" ||
-    event.code === "PageDown" ||
-    event.code === "Minus" ||
-    event.code === "Equal" ||
-    event.code === "BracketLeft" ||
-    event.code === "BracketRight" ||
-    event.code === "Comma" ||
-    event.code === "Period" ||
-    event.code === "Slash"
-  ) {
-    primary = event.code;
-  } else if (/^Key[A-Z]$/.test(event.code)) {
-    primary = event.code.slice(3);
-  } else if (/^Digit[0-9]$/.test(event.code)) {
-    primary = event.code.slice(5);
-  }
-
-  if (!primary) return null;
-
-  const parts: string[] = [];
-  if (event.ctrlKey) parts.push("Ctrl");
-  if (event.altKey) parts.push("Alt");
-  if (event.shiftKey) parts.push("Shift");
-  parts.push(primary);
-  return parts.join("+");
 }
 
 function formatRateKhz(rate: number): string {
@@ -216,6 +220,10 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!isOpen) return;
+    if (activeTab !== "hotkeys") {
+      setRecordingActionId(null);
+      setHotkeyError(null);
+    }
     if (activeTab === "audio") {
       void refreshDevices();
     } else if (activeTab === "network" && isTauriRuntime()) {
@@ -243,7 +251,15 @@ export function SettingsModal() {
     };
   }, [isOpen, activeTab, dislikedExpanded, radioFeedbackStats.dislikedCount]);
 
-  // 录制自定义全局快捷键时，在捕获阶段拦截按键，防止干扰应用内快捷键或意外关闭弹窗
+  const saveShortcut = useCallback((actionId: string, accelerator: string) => {
+    setRecordingActionId(null);
+    setHotkeyError(null);
+    void setGlobalHotkeyBinding(actionId, accelerator).then((res) => {
+      if (!res.ok) setHotkeyError(res.error ?? "修改快捷键失败");
+    });
+  }, [setGlobalHotkeyBinding]);
+
+  // 录制时在捕获阶段拦截按键，防止干扰应用内快捷键或意外关闭弹窗
   useEffect(() => {
     if (!recordingActionId) return;
 
@@ -260,24 +276,25 @@ export function SettingsModal() {
       const accel = keyboardEventToAccelerator(event);
       if (!accel) return;
 
+      if (isLinuxDesktop && event.metaKey) {
+        setHotkeyError("暂不支持 Super 键，请使用 Ctrl / Alt / Shift");
+        return;
+      }
+      if (isLinuxDesktop && isReservedShortcut(accel)) {
+        setHotkeyError("该组合键已用于搜索、切歌或调节音量，请换一个组合键");
+        return;
+      }
       if (!event.ctrlKey && !event.altKey && !event.shiftKey) {
         setHotkeyError("请至少包含 Ctrl / Alt / Shift 修饰键之一");
         return;
       }
 
-      const targetId = recordingActionId;
-      setRecordingActionId(null);
-      setHotkeyError(null);
-      void setGlobalHotkeyBinding(targetId, accel).then((res) => {
-        if (!res.ok) {
-          setHotkeyError(res.error ?? "修改快捷键失败");
-        }
-      });
+      saveShortcut(recordingActionId, accel);
     };
 
     window.addEventListener("keydown", handleCaptureKeyDown, true);
     return () => window.removeEventListener("keydown", handleCaptureKeyDown, true);
-  }, [recordingActionId, setGlobalHotkeyBinding]);
+  }, [recordingActionId, saveShortcut]);
 
   if (!isOpen) return null;
 
@@ -654,23 +671,24 @@ export function SettingsModal() {
           {/* Tab 2：快捷键与漫游 */}
           {activeTab === "hotkeys" && (
             <>
-              {/* 系统级全局媒体快捷键 */}
               <div className="audio-field">
                 <div className="audio-toggle-row">
                   <div className="audio-toggle-copy">
                     <div className="audio-field-label inline-icon-label">
                       <Keyboard size={13.5} strokeWidth={1.9} />
-                      全局快捷键
+                      {hotkeyTitle}
                     </div>
                     <p className="audio-field-desc">
-                      关闭主窗口到托盘后依然可用；点击快捷键胶囊可自定义，按 Esc 取消录制
+                      {isLinuxDesktop
+                        ? "仅窗口获焦时生效。点击下方按键录制新组合，按 Esc 取消。"
+                        : "关闭主窗口到托盘后依然可用；点击快捷键胶囊可自定义，按 Esc 取消录制"}
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={globalHotkeys.enabled}
-                    aria-label="全局快捷键总开关"
+                    aria-label={`${hotkeyTitle}总开关`}
                     className={`ios-switch ${globalHotkeys.enabled ? "checked" : ""}`}
                     onClick={() => {
                       setRecordingActionId(null);
@@ -682,7 +700,7 @@ export function SettingsModal() {
                   </button>
                 </div>
 
-                <div className="hotkey-status-list" role="list" aria-label="全局快捷键状态">
+                <div className="hotkey-status-list" role="list" aria-label={`${hotkeyTitle}状态`}>
                   {globalHotkeys.items.map((item) => {
                     const isRecording = recordingActionId === item.id;
                     return (
@@ -697,11 +715,23 @@ export function SettingsModal() {
                             setRecordingActionId(isRecording ? null : item.id);
                           }}
                         >
-                          {isRecording ? "按下组合键…" : item.shortcut}
+                          {isRecording ? "按下组合键…" : item.shortcut || "未设置"}
                         </button>
-                        <span className={`hotkey-state-pill ${item.status}`}>
-                          {formatHotkeyStatusLabel(item.status)}
-                        </span>
+                        {isLinuxDesktop ? (
+                          <button
+                            type="button"
+                            className="hotkey-mini-btn subtle"
+                            disabled={!item.accelerator}
+                            aria-label={`清空${item.label}快捷键`}
+                            onClick={() => saveShortcut(item.id, "")}
+                          >
+                            清空
+                          </button>
+                        ) : (
+                          <span className={`hotkey-state-pill ${item.status}`}>
+                            {formatHotkeyStatusLabel(item.status)}
+                          </span>
+                        )}
                       </div>
                     );
                   })}
@@ -710,25 +740,27 @@ export function SettingsModal() {
                 {hotkeyError && <div className="audio-notice-banner error">{hotkeyError}</div>}
 
                 <div className="hotkey-footer-actions">
-                  <button
-                    type="button"
-                    className="hotkey-mini-btn"
-                    disabled={!globalHotkeys.enabled || reregistering}
-                    title="关闭占用热键的软件（如官方 QQ 音乐）后，点此一键抢回热键"
-                    onClick={() => {
-                      setRecordingActionId(null);
-                      setHotkeyError(null);
-                      setReregistering(true);
-                      void reregisterGlobalHotkeys().finally(() => setReregistering(false));
-                    }}
-                  >
-                    <RefreshCw
-                      size={12}
-                      strokeWidth={2}
-                      className={reregistering ? "spin-icon" : ""}
-                    />
-                    <span>{reregistering ? "注册中…" : "重新注册"}</span>
-                  </button>
+                  {!isLinuxDesktop && (
+                    <button
+                      type="button"
+                      className="hotkey-mini-btn"
+                      disabled={!globalHotkeys.enabled || reregistering}
+                      title="关闭占用热键的软件（如官方 QQ 音乐）后，点此一键抢回热键"
+                      onClick={() => {
+                        setRecordingActionId(null);
+                        setHotkeyError(null);
+                        setReregistering(true);
+                        void reregisterGlobalHotkeys().finally(() => setReregistering(false));
+                      }}
+                    >
+                      <RefreshCw
+                        size={12}
+                        strokeWidth={2}
+                        className={reregistering ? "spin-icon" : ""}
+                      />
+                      <span>{reregistering ? "注册中…" : "重新注册"}</span>
+                    </button>
+                  )}
 
                   {(globalHotkeys.bindings.togglePlay !== "Ctrl+Alt+F5" ||
                     globalHotkeys.bindings.nextTrack !== "Ctrl+Alt+ArrowRight" ||
@@ -746,6 +778,15 @@ export function SettingsModal() {
                     </button>
                   )}
                 </div>
+                {isLinuxDesktop && (
+                  <>
+                    <p className="audio-field-desc">
+                      关闭或清空以上组合键后，仍可在窗口内按空格播放或暂停，按 Ctrl + ← / → 切歌。
+                      支持 MPRIS 的桌面还可用媒体键控制后台播放，部分键盘需同时按 Fn。
+                    </p>
+                    <LinuxMediaKeys />
+                  </>
+                )}
               </div>
 
               <div className="settings-section-divider" />

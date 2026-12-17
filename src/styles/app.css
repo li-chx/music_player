@@ -4592,6 +4592,27 @@ button:disabled {
   color: var(--text-secondary);
 }
 
+.media-commands summary {
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.media-commands .hotkey-status-list {
+  margin-top: 7px;
+}
+
+.media-command-row {
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+  gap: 4px;
+}
+
+.media-command-row code {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
 .hotkey-keycap {
   justify-self: start;
   padding: 2px 7px;

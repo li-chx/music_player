@@ -1979,13 +1979,13 @@ mod tests {
         })
         .unwrap();
         db.save_global_hotkeys_enabled(false).unwrap();
-        db.save_global_hotkeys_bindings(&GlobalHotkeyBindings {
+        let bindings = GlobalHotkeyBindings {
             toggle_play: "Ctrl+Alt+P".into(),
             next_track: "Ctrl+Alt+ArrowRight".into(),
-            prev_track: "Ctrl+Alt+ArrowLeft".into(),
+            prev_track: String::new(),
             ctrl_alt_migrated: true,
-        })
-        .unwrap();
+        };
+        db.save_global_hotkeys_bindings(&bindings).unwrap();
 
         let prefs = db.load_preferences().unwrap();
         assert_eq!(prefs.theme, Some(ThemeMode::Dark));
@@ -2006,10 +2006,7 @@ mod tests {
             })
         );
         assert_eq!(prefs.global_hotkeys_enabled, Some(false));
-        assert_eq!(
-            prefs.global_hotkeys_bindings.as_ref().map(|b| b.toggle_play.as_str()),
-            Some("Ctrl+Alt+P")
-        );
+        assert_eq!(prefs.global_hotkeys_bindings, Some(bindings));
 
         let (q1, g1) = db.get_or_create_device_identity().unwrap();
         let (q2, g2) = db.get_or_create_device_identity().unwrap();

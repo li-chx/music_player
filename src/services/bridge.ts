@@ -52,6 +52,11 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export const isLinuxDesktop =
+  typeof navigator !== "undefined" &&
+  /\bLinux\b/.test(navigator.userAgent) &&
+  !/\bAndroid\b/.test(navigator.userAgent);
+
 export const backendBridge = {
   getAppSnapshot: () => invoke<AppSnapshot>("get_app_snapshot"),
 

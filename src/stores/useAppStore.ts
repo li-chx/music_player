@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import { backendBridge, isTauriRuntime } from "../services/bridge";
+import { backendBridge, isLinuxDesktop, isTauriRuntime } from "../services/bridge";
 import type {
   ActiveRadioSession,
   AppSnapshot,
@@ -769,7 +769,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
     const snapshot = await backendBridge.appSetGlobalHotkeysEnabled(enabled);
     get().applySnapshot(snapshot, false);
-    if (!enabled) {
+    if (isLinuxDesktop) {
+      get().pushToast(
+        enabled ? "success" : "info",
+        enabled ? "已开启自定义窗口快捷键" : "已关闭自定义窗口快捷键",
+        2200,
+      );
+    } else if (!enabled) {
       get().pushToast("info", "已关闭系统全局快捷键", 2200);
     } else {
       const occupiedCount = snapshot.globalHotkeys.items.filter(
@@ -815,7 +821,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const snapshot = await backendBridge.appSetGlobalHotkeyBinding(actionId, accelerator);
       get().applySnapshot(snapshot, false);
       const item = snapshot.globalHotkeys.items.find((i) => i.id === actionId);
-      if (item?.status === "occupied") {
+      if (item && !item.accelerator) {
+        get().pushToast("info", `已清空「${item.label}」快捷键`, 2400);
+      } else if (item?.status === "occupied") {
         get().pushToast("warning", `已保存 ${item.shortcut}，但当前被其他软件占用`, 3000);
       } else if (item) {
         get().pushToast("success", `已更新「${item.label}」为 ${item.shortcut}`, 2400);
@@ -831,7 +839,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!isTauriRuntime()) return;
     const snapshot = await backendBridge.appResetGlobalHotkeys();
     get().applySnapshot(snapshot, false);
-    get().pushToast("info", "已恢复默认全局快捷键（Ctrl + Alt）", 2400);
+    get().pushToast(
+      "info",
+      isLinuxDesktop ? "已恢复默认窗口快捷键" : "已恢复默认全局快捷键（Ctrl + Alt）",
+      2400,
+    );
   },
 
   cachePlaylistTracks: (playlistId, tracks) => {

@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 
+import { isLinuxDesktop } from "../services/bridge";
 import { useAppStore } from "../stores/useAppStore";
+import { matchPlaybackShortcut } from "../utils/keyboard";
 
 export const FOCUS_SEARCH_EVENT = "app:focus-search";
 
@@ -22,6 +24,25 @@ function isEditableElement(target: EventTarget | null): boolean {
  * - `Esc`：按顶层优先级逐层关闭菜单/弹窗/队列抽屉/全屏沉浸播放页
  */
 export function useGlobalShortcuts(): void {
+  useEffect(() => {
+    if (!isLinuxDesktop) return;
+
+    // 录制在 window 捕获阶段优先处理。随后匹配用户组合键，避免被卡片的空格等操作截获。
+    const handlePlaybackShortcut = (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented || isEditableElement(event.target)) return;
+      const store = useAppStore.getState();
+      const action = matchPlaybackShortcut(event, store.globalHotkeys);
+      if (!action) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void store[action]();
+    };
+
+    document.addEventListener("keydown", handlePlaybackShortcut, true);
+    return () => document.removeEventListener("keydown", handlePlaybackShortcut, true);
+  }, []);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented) return;

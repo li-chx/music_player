@@ -225,6 +225,9 @@ pub struct ToastPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub status: PlayerStatus,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(crate) track_loaded: bool,
     pub play_mode: PlayMode,
     pub quality: QualityLevel,
     pub volume: f32,
@@ -745,6 +748,8 @@ impl InnerAppState {
 
         AppSnapshot {
             status: self.status,
+            #[cfg(target_os = "linux")]
+            track_loaded: current.is_some_and(|t| self.loaded_track_id.as_ref() == Some(&t.id)),
             play_mode: self.play_mode,
             quality: self.quality,
             volume: self.volume,
@@ -1588,21 +1593,14 @@ impl AppState {
             return;
         };
 
-        // 0. 立即同步曲目元数据到 Windows SMTC（已缓存封面即时显示，未缓存封面由异步任务补齐）
+        // 0. 同步系统媒体控制元数据（已缓存封面即时显示，未缓存封面由异步任务补齐）
         if let Some(mc) = app.try_state::<MediaControlsHandle>() {
             let cached_cover = existing_cached_cover_path(&storage, &track);
             {
                 let mut guard = self.inner.write().expect("AppState RwLock poisoned");
                 guard.last_smtc_track_id = Some(track.id.clone());
             }
-            mc.update_track(SmtcTrackMeta {
-                track_id: track.id.clone(),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                album: track.album.clone(),
-                duration_ms: track.duration_ms,
-                cover_path: cached_cover.clone(),
-            });
+            mc.update_track(SmtcTrackMeta::new(&track, cached_cover.clone()));
 
             if cached_cover.is_none() {
                 let app_handle = app.clone();
@@ -1789,6 +1787,24 @@ impl AppState {
         guard.snapshot(live_pos, seq, pipeline)
     }
 
+    /// MPRIS 客户端会频繁读取进度，避免为此复制整份队列。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn media_position_ms(&self) -> u64 {
+        let engine = self.engine();
+        let guard = self.inner.read().expect("AppState RwLock poisoned");
+        if guard.status == PlayerStatus::Stopped {
+            return 0;
+        }
+        let position = engine
+            .filter(|_| guard.loaded_track_id.is_some())
+            .map(|e| e.live_position_ms())
+            .unwrap_or(guard.position_ms);
+        match guard.current_duration_ms() {
+            0 => position,
+            duration => position.min(duration),
+        }
+    }
+
     pub fn current_track_id(&self) -> Option<String> {
         self.inner
             .read()
@@ -1939,7 +1955,7 @@ impl AppState {
         let snapshot = self.snapshot();
         crate::platform::tray::sync_tray_state(app, &snapshot);
 
-        // 同步 Windows SMTC 播放状态与时间轴（无论主窗口是否存在均生效）
+        // 同步系统媒体控制（无论主窗口是否存在均生效）
         if let Some(mc) = app.try_state::<MediaControlsHandle>() {
             if let Some(track) = snapshot
                 .current_index
@@ -1958,24 +1974,15 @@ impl AppState {
                     let cached_cover = self
                         .storage()
                         .and_then(|db| existing_cached_cover_path(&db, track));
-                    mc.update_track(SmtcTrackMeta {
-                        track_id: track.id.clone(),
-                        title: track.title.clone(),
-                        artist: track.artist.clone(),
-                        album: track.album.clone(),
-                        duration_ms: track.duration_ms,
-                        cover_path: cached_cover,
-                    });
+                    mc.update_track(SmtcTrackMeta::new(track, cached_cover));
                 }
+            } else {
+                self.inner
+                    .write()
+                    .expect("AppState RwLock poisoned")
+                    .last_smtc_track_id = None;
             }
-            let has_queue = !snapshot.queue.is_empty();
-            mc.update_playback(
-                snapshot.status,
-                snapshot.position_ms,
-                snapshot.duration_ms,
-                has_queue,
-                has_queue,
-            );
+            mc.update_playback(&snapshot);
         }
 
         if app.get_webview_window("main").is_some() {
@@ -3649,7 +3656,7 @@ impl AppState {
 
         let snapshot = self.emit_state_changed(app);
         if let Some(mc) = app.try_state::<MediaControlsHandle>() {
-            mc.update_timeline(target_ms, snapshot.duration_ms);
+            mc.seeked(target_ms, snapshot.duration_ms);
         }
         self.emit_playback_tick_payload(
             app,

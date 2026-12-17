@@ -1,4 +1,4 @@
-//! 操作系统级全局媒体快捷键（纯 Rust Win32 `RegisterHotKey` 托管）。
+//! 媒体快捷键设置。Windows 通过 Win32 `RegisterHotKey` 全局注册，Linux 由前端在窗口内处理。
 //!
 //! 关键实现规范：
 //! - 默认组合键对齐 QQ 音乐习惯：`Ctrl + Alt + F5`（播放/暂停）、`Ctrl + Alt + →`（下一首）、
@@ -29,7 +29,7 @@ pub enum GlobalHotkeyStatus {
 pub struct GlobalHotkeyItemState {
     pub id: String,
     pub label: String,
-    /// 规范按键串（如 `Ctrl+Alt+F5`、`Ctrl+Alt+ArrowRight`，供持久化与编辑对比）
+    /// 规范按键串（如 `Ctrl+Alt+F5`、`Ctrl+Alt+ArrowRight`），空字符串表示未绑定
     pub accelerator: String,
     /// 面向 UI 展示的格式化按键文本（如 `Ctrl + Alt + F5`、`Ctrl + Alt + →`）
     pub shortcut: String,
@@ -95,29 +95,32 @@ impl GlobalHotkeyBindings {
         action_id: &str,
         raw_accelerator: &str,
     ) -> Result<Self, String> {
-        let parsed = parse_shortcut_combo(raw_accelerator)?;
         let mut next = self.clone();
         next.ctrl_alt_migrated = true;
 
-        match action_id {
-            "togglePlay" => next.toggle_play = parsed.canonical.clone(),
-            "nextTrack" => next.next_track = parsed.canonical.clone(),
-            "prevTrack" => next.prev_track = parsed.canonical.clone(),
+        let binding = match action_id {
+            "togglePlay" => &mut next.toggle_play,
+            "nextTrack" => &mut next.next_track,
+            "prevTrack" => &mut next.prev_track,
             _ => return Err(format!("未知的快捷键动作: {action_id}")),
+        };
+        if raw_accelerator.trim().is_empty() {
+            binding.clear();
+            return Ok(next);
         }
 
-        // 防止 3 个动作绑定到完全相同的组合键
+        let parsed = parse_shortcut_combo(raw_accelerator)?;
         let all = [
-            ("togglePlay", &next.toggle_play),
-            ("nextTrack", &next.next_track),
-            ("prevTrack", &next.prev_track),
+            ("togglePlay", &self.toggle_play),
+            ("nextTrack", &self.next_track),
+            ("prevTrack", &self.prev_track),
         ];
         for (other_id, other_val) in all {
             if other_id != action_id && other_val.eq_ignore_ascii_case(&parsed.canonical) {
                 return Err(format!("快捷键 {} 已被其他播控动作占用", parsed.display));
             }
         }
-
+        *binding = parsed.canonical;
         Ok(next)
     }
 }
@@ -559,6 +562,10 @@ mod win_impl {
 
         for idx in 0..3 {
             let accel = accels[idx];
+            if accel.is_empty() {
+                active_labels[idx].clear();
+                continue;
+            }
             let Ok(parsed) = parse_shortcut_combo(accel) else {
                 registered_flags[idx] = false;
                 statuses[idx] = GlobalHotkeyStatus::Disabled;
@@ -676,9 +683,11 @@ mod win_impl {
             if msg.message == WM_HOTKEY {
                 let hotkey_id = msg.wParam.0 as i32;
                 let (action_name, shortcut_name) = match hotkey_id {
-                    HOTKEY_ID_TOGGLE_PLAY => ("togglePlay", active_labels[0].clone()),
-                    HOTKEY_ID_NEXT_TRACK => ("nextTrack", active_labels[1].clone()),
-                    HOTKEY_ID_PREV_TRACK => ("prevTrack", active_labels[2].clone()),
+                    HOTKEY_ID_TOGGLE_PLAY if registered_flags[0] => {
+                        ("togglePlay", &active_labels[0])
+                    }
+                    HOTKEY_ID_NEXT_TRACK if registered_flags[1] => ("nextTrack", &active_labels[1]),
+                    HOTKEY_ID_PREV_TRACK if registered_flags[2] => ("prevTrack", &active_labels[2]),
                     _ => continue,
                 };
                 eprintln!("[hotkey] fired {shortcut_name} ({action_name})");
@@ -758,6 +767,21 @@ mod non_win_impl {
 
     use super::{build_state, GlobalHotkeyBindings, GlobalHotkeyStatus, GlobalHotkeysState};
 
+    pub(super) fn window_state(
+        enabled: bool,
+        bindings: GlobalHotkeyBindings,
+    ) -> GlobalHotkeysState {
+        let mut state = build_state(enabled, bindings, [GlobalHotkeyStatus::Disabled; 3]);
+        if cfg!(target_os = "linux") && enabled {
+            for item in &mut state.items {
+                if !item.accelerator.is_empty() {
+                    item.status = GlobalHotkeyStatus::Active;
+                }
+            }
+        }
+        state
+    }
+
     #[derive(Clone)]
     pub struct PlatformHotkeyManager {
         state: Arc<Mutex<GlobalHotkeysState>>,
@@ -770,11 +794,7 @@ mod non_win_impl {
             initial_bindings: GlobalHotkeyBindings,
         ) -> Self {
             Self {
-                state: Arc::new(Mutex::new(build_state(
-                    initial_enabled,
-                    initial_bindings,
-                    [GlobalHotkeyStatus::Disabled; 3],
-                ))),
+                state: Arc::new(Mutex::new(window_state(initial_enabled, initial_bindings))),
             }
         }
 
@@ -783,7 +803,7 @@ mod non_win_impl {
         }
 
         pub fn apply(&self, enabled: bool, bindings: GlobalHotkeyBindings) -> GlobalHotkeysState {
-            let next = build_state(enabled, bindings, [GlobalHotkeyStatus::Disabled; 3]);
+            let next = window_state(enabled, bindings);
             if let Ok(mut g) = self.state.lock() {
                 *g = next.clone();
             }
@@ -905,6 +925,48 @@ mod tests {
         };
         assert!(!user_custom.migrate_legacy_defaults_if_needed());
         assert_eq!(user_custom.toggle_play, "Ctrl+Shift+F5");
+    }
+
+    #[test]
+    fn clearing_shortcuts_is_independent_and_frees_the_combination() {
+        let defaults = GlobalHotkeyBindings::default();
+        assert!(defaults.update_action_binding("unknown", "").is_err());
+        let cleared = defaults.update_action_binding("togglePlay", "").unwrap();
+        assert_eq!(cleared.toggle_play, "");
+        assert_eq!(cleared.next_track, defaults.next_track);
+        assert_eq!(cleared.prev_track, defaults.prev_track);
+
+        let mut empty = cleared.update_action_binding("nextTrack", " ").unwrap();
+        empty = empty.update_action_binding("prevTrack", "").unwrap();
+        assert_eq!(empty.next_track, "");
+        assert_eq!(empty.prev_track, "");
+        assert!(!empty.migrate_legacy_defaults_if_needed());
+
+        let rebound = empty
+            .update_action_binding("nextTrack", "Alt+Ctrl+F5")
+            .unwrap();
+        assert_eq!(rebound.next_track, DEFAULT_TOGGLE_PLAY_ACCEL);
+        assert!(rebound
+            .update_action_binding("prevTrack", "Ctrl+Alt+F5")
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_window_shortcuts_require_enabled_and_bound_actions() {
+        let bindings = GlobalHotkeyBindings::default()
+            .update_action_binding("nextTrack", "")
+            .unwrap();
+        let state = non_win_impl::window_state(true, bindings.clone());
+        assert_eq!(state.items[0].status, GlobalHotkeyStatus::Active);
+        assert_eq!(state.items[1].status, GlobalHotkeyStatus::Disabled);
+        assert_eq!(state.items[1].shortcut, "");
+        assert_eq!(state.items[2].status, GlobalHotkeyStatus::Active);
+        let disabled = non_win_impl::window_state(false, bindings);
+        assert!(disabled
+            .items
+            .iter()
+            .all(|item| item.status == GlobalHotkeyStatus::Disabled));
     }
 
     #[test]
