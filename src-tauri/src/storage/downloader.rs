@@ -203,7 +203,7 @@ async fn run_download_job(
     if let Some(ref c) = cred {
         if c.is_near_expiry() && c.can_refresh() {
             if let Ok(refreshed) = state
-                .refresh_credential_serialized(api_client, false)
+                .refresh_credential_serialized(api_client, false, Some(c))
                 .await
             {
                 cred = Some(refreshed);
@@ -228,7 +228,7 @@ async fn run_download_job(
                 if let Some(ref c) = cred {
                     if c.can_refresh() {
                         if let Ok(refreshed) = state
-                            .refresh_credential_serialized(api_client, true)
+                            .refresh_credential_serialized(api_client, true, Some(c))
                             .await
                         {
                             resolve_official_media_candidates(

@@ -1129,6 +1129,7 @@ mod tests {
         .expect("client init");
         let cred = Credential {
             login_type: LoginType::Wechat,
+            qq_tokens: None,
             musicid: 123456789,
             str_musicid: "123456789".to_string(),
             musickey: "W_X_TEST_KEY".to_string(),

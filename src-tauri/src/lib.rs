@@ -75,6 +75,10 @@ pub fn run() {
             let storage = StorageDb::open_for_app(app.handle())
                 .map_err(|e| std::io::Error::other(format!("init sqlite storage failed: {e}")))?;
 
+            if let Ok(cache) = app.path().app_cache_dir() {
+                api::renewal_log::init(&cache);
+            }
+
             // 启动时清理上次异常退出遗留的未入库音频缓存半成品
             cleanup_orphan_audio_files(&storage);
 
@@ -131,6 +135,13 @@ pub fn run() {
 
             platform::tray::setup_tray(app)?;
             platform::window::ensure_main_window(app.handle())?;
+
+            let watcher = state.inner().clone();
+            let api = api_client.clone();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                watcher.watch_qq_session(handle, api).await;
+            });
 
             // 若存在历史登录凭证，后台异步静默校验续期并同步个人“我喜欢”与歌单
             if has_saved_cred {

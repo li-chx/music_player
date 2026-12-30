@@ -836,9 +836,9 @@ async fn finalize_login_success(
         is_green_vip: false,
         vip_label: None,
     };
-    if let Err(err) = storage.save_credential(&initial_record) {
-        eprintln!("[auth][{tag}] initial persist credential failed: {err}");
-    }
+    let state = app.state::<AppState>();
+    let expected = credential.clone();
+    state.begin_login(&initial_record, storage);
 
     // 2. 补充拉取真实昵称、头像（Rust 代理缓存）与绿钻/VIP 权益
     let final_record = match api_client
@@ -857,7 +857,7 @@ async fn finalize_login_success(
                     credential.encrypt_uin = euin;
                 }
             }
-            let enriched = StoredCredentialRecord {
+            StoredCredentialRecord {
                 credential,
                 nick: info.nick,
                 avatar_url: info.avatar_url,
@@ -865,11 +865,12 @@ async fn finalize_login_success(
                 vip_level: info.vip_level,
                 is_green_vip: info.is_green_vip,
                 vip_label: info.vip_label,
-            };
-            if let Err(err) = storage.save_credential(&enriched) {
-                eprintln!("[auth][{tag}] enriched persist credential failed: {err}");
             }
-            enriched
+        }
+        Err(err) if login_type == LoginType::Qq && err == crate::api::client::QQ_EXPIRED => {
+            state.notify_expired(&expected, app);
+            emit_qr_status(app, session_id, login_type, QrStatusKind::Error, err);
+            return;
         }
         Err(err) => {
             eprintln!("[auth][{tag}] profile fetch degraded to fallback nick: {err}");
@@ -877,8 +878,12 @@ async fn finalize_login_success(
         }
     };
 
-    let state = app.state::<AppState>();
-    state.set_authenticated(final_record, app);
+    if state
+        .finish_profile(&expected, final_record, storage, app)
+        .is_err()
+    {
+        return;
+    }
 
     // 扫码成功后后台同步个人“我喜欢”与自建/收藏歌单
     let app_for_lib = app.clone();

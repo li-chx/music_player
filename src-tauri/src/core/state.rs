@@ -1,4 +1,5 @@
 mod playback;
+mod session;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -583,6 +584,8 @@ struct InnerAppState {
     rng_state: u64,
     auth_record: Option<StoredCredentialRecord>,
     auth_validating: bool,
+    refresh_retry_ms: u64,
+    last_refresh_ms: u64,
     auth_notice: Option<String>,
     cover_palette: CoverPalette,
     show_lyric_trans: bool,
@@ -645,6 +648,8 @@ impl InnerAppState {
             rng_state,
             auth_record: None,
             auth_validating: false,
+            refresh_retry_ms: 0,
+            last_refresh_ms: 0,
             auth_notice: None,
             cover_palette: initial_palette,
             show_lyric_trans: true,
@@ -791,11 +796,12 @@ impl InnerAppState {
             is_maximized: self.is_maximized,
             audio_pipeline,
             auth: AuthStateSnapshot {
-                logged_in: self.auth_record.is_some(),
+                logged_in: self.auth_record.is_some() && self.auth_notice.is_none(),
                 validating: self.auth_validating,
                 profile: self
                     .auth_record
                     .as_ref()
+                    .filter(|_| self.auth_notice.is_none())
                     .map(StoredCredentialRecord::to_user_profile),
                 notice: self.auth_notice.clone(),
             },
@@ -832,7 +838,6 @@ pub struct AppState {
     autoplay_on_refill_ready: Arc<AtomicBool>,
     /// 并发凭证续期异步互斥锁（避免多请求同时遇到过期凭证重复触发刷新）
     refresh_mutex: Arc<tokio::sync::Mutex<()>>,
-    last_refresh_epoch_ms: Arc<AtomicU64>,
     /// 歌单/红心写操作防连点在途锁（按 `fav:{mid}` / `pl:{dir_id}:{mid}` 去重，避免连点触发并发重复删歌）
     in_flight_writes: Arc<Mutex<HashSet<String>>>,
 }
@@ -872,7 +877,6 @@ impl AppState {
             is_refilling_radio: Arc::new(AtomicBool::new(false)),
             autoplay_on_refill_ready: Arc::new(AtomicBool::new(false)),
             refresh_mutex: Arc::new(tokio::sync::Mutex::new(())),
-            last_refresh_epoch_ms: Arc::new(AtomicU64::new(0)),
             in_flight_writes: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -891,40 +895,6 @@ impl AppState {
         } else {
             None
         }
-    }
-
-    /// 串行化静默凭证续期（带 30 秒合并窗口，严禁任何 `std::sync` 锁跨越 `.await`）
-    pub async fn refresh_credential_serialized(
-        &self,
-        api_client: &QqMusicClient,
-        force: bool,
-    ) -> Result<Credential, String> {
-        let _lock = self.refresh_mutex.lock().await;
-        let now_ms = current_unix_ms();
-        let prev_ms = self.last_refresh_epoch_ms.load(Ordering::Acquire);
-        if !force && now_ms.saturating_sub(prev_ms) < 30_000 {
-            if let Some(cred) = self.current_credential() {
-                if cred.has_key() {
-                    return Ok(cred);
-                }
-            }
-        }
-
-        let current = self
-            .current_credential()
-            .ok_or_else(|| "当前未登录任何账号".to_string())?;
-        if !current.can_refresh() {
-            return Err("当前凭证缺少续期密钥，请重新扫码登录".to_string());
-        }
-
-        let refreshed = api_client.refresh_credential(&current).await?;
-        if let Some(storage) = self.storage() {
-            self.update_refreshed_credential(refreshed.clone(), &storage);
-        }
-        self.last_refresh_epoch_ms
-            .store(current_unix_ms(), Ordering::Release);
-        eprintln!("[auth] serialized credential refresh succeeded");
-        Ok(refreshed)
     }
 
     pub fn recent_roam_mids_set(&self) -> HashSet<String> {
@@ -1357,21 +1327,6 @@ impl AppState {
         self.emit_state_changed(app);
     }
 
-    pub fn update_refreshed_credential(&self, refreshed: Credential, storage: &StorageDb) {
-        let updated_record = {
-            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
-            if let Some(ref mut rec) = guard.auth_record {
-                rec.credential = refreshed;
-                Some(rec.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(rec) = updated_record {
-            let _ = storage.save_credential(&rec);
-        }
-    }
-
     pub fn initial_volume(&self) -> f32 {
         self.inner
             .read()
@@ -1462,16 +1417,6 @@ impl AppState {
             .clone()
     }
 
-    pub fn set_authenticated(&self, record: StoredCredentialRecord, app: &AppHandle) -> AppSnapshot {
-        {
-            let mut guard = self.inner.write().expect("AppState RwLock poisoned");
-            guard.auth_record = Some(record);
-            guard.auth_validating = false;
-            guard.auth_notice = None;
-        }
-        self.emit_state_changed(app)
-    }
-
     pub fn set_auth_validating(&self, validating: bool, app: &AppHandle) {
         {
             let mut guard = self.inner.write().expect("AppState RwLock poisoned");
@@ -1486,20 +1431,11 @@ impl AppState {
             guard.auth_record = None;
             guard.auth_validating = false;
             guard.auth_notice = notice;
-            guard.online_playlists.clear();
-            guard.favorites_disstid = None;
-            guard.favorites_tracks.clear();
-            guard.liked_song_mids.clear();
-            guard.playlist_memberships.clear();
-            for track in &mut guard.queue {
-                if track.source_kind == TrackSourceKind::Online {
-                    track.liked = false;
-                }
+            guard.reset_account_library();
+            if let Some(db) = self.storage() {
+                let _ = db.clear_credential();
+                let _ = db.clear_all_playlist_memberships();
             }
-        }
-        if let Some(db) = self.storage() {
-            let _ = db.clear_credential();
-            let _ = db.clear_all_playlist_memberships();
         }
         self.emit_state_changed(app)
     }
@@ -2337,7 +2273,7 @@ impl AppState {
         if let Some(ref c) = cred {
             if c.is_near_expiry() && c.can_refresh() {
                 if let Ok(refreshed) = self
-                    .refresh_credential_serialized(api_client.inner(), false)
+                    .refresh_credential_serialized(api_client.inner(), false, Some(c))
                     .await
                 {
                     cred = Some(refreshed);
@@ -2362,7 +2298,7 @@ impl AppState {
                 if let Some(ref c) = cred {
                     if c.can_refresh() {
                         match self
-                            .refresh_credential_serialized(api_client.inner(), true)
+                            .refresh_credential_serialized(api_client.inner(), true, Some(c))
                             .await
                         {
                             Ok(refreshed) => {
@@ -2841,7 +2777,10 @@ impl AppState {
             .await
             {
                 Ok(res) if res.auth_expired => {
-                    if let Ok(refreshed) = state.refresh_credential_serialized(&api, true).await {
+                    if let Ok(refreshed) = state
+                        .refresh_credential_serialized(&api, true, cred.as_ref())
+                        .await
+                    {
                         fetch_radio_tracks(
                             &api,
                             Some(&refreshed),
@@ -3221,7 +3160,10 @@ impl AppState {
 
             let fetched = match first_res {
                 Ok(res) if res.auth_expired => {
-                    if let Ok(refreshed) = state.refresh_credential_serialized(&api, true).await {
+                    if let Ok(refreshed) = state
+                        .refresh_credential_serialized(&api, true, cred.as_ref())
+                        .await
+                    {
                         fetch_radio_tracks(
                             &api,
                             Some(&refreshed),
@@ -4001,7 +3943,10 @@ impl AppState {
         // 若首次失败返回凭证过期，静默续期一次后重试
         if let Err(ref err) = write_res {
             if err.auth_expired && cred.can_refresh() {
-                if let Ok(refreshed) = self.refresh_credential_serialized(&api, true).await {
+                if let Ok(refreshed) = self
+                    .refresh_credential_serialized(&api, true, Some(&cred))
+                    .await
+                {
                     cred = refreshed;
                     write_res = sync_online_favorite(&api, &cred, identity, new_liked).await;
                 }

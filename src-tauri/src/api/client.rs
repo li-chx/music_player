@@ -7,6 +7,9 @@
 //! - 实现 QQ / 微信扫码 `code` 换取正式 `Credential` 与 `refresh_credential` 静默续期；
 //! - 实现登录用户信息（昵称、头像、绿钻/VIP 权益）拉取，并在 Rust 侧代理拉取头像转存本地缓存与 Data URL。
 
+mod qq;
+pub(crate) use qq::QQ_EXPIRED;
+
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -646,11 +649,15 @@ impl QqMusicClient {
         parse_login_credential_response(&resp, LoginType::Wechat, None)
     }
 
-    /// 使用已有 `refresh_key` / `musickey` 静默续期凭证
+    /// 按登录渠道使用各自的续期参数
     /// 严格区分整数型 `musicid` 与字符串型 `str_musicid`
     pub async fn refresh_credential(&self, current: &Credential) -> Result<Credential, String> {
         if !current.can_refresh() {
             return Err("当前凭证缺少续期密钥，请重新扫码登录".to_string());
+        }
+
+        if current.login_type == LoginType::Qq {
+            return self.refresh_qq(current).await;
         }
 
         let str_musicid = current.effective_uin_string();
@@ -748,7 +755,11 @@ impl QqMusicClient {
             .and_then(Value::as_i64)
             .unwrap_or(-1);
 
-        if is_auth_expired_code(user_code) && is_auth_expired_code(vip_code) {
+        if credential.login_type == LoginType::Qq {
+            if !qq::valid_user_info(&resp)? {
+                return Err(QQ_EXPIRED.to_string());
+            }
+        } else if is_auth_expired_code(user_code) && is_auth_expired_code(vip_code) {
             return Err("登录凭证已过期或失效".to_string());
         }
 
@@ -970,13 +981,27 @@ fn parse_login_credential_response(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let expires_at = if expired_in > 0 {
-        now + expired_in
+    let (qq_tokens, expires_at) = if default_login_type == LoginType::Qq {
+        if login_type != LoginType::Qq {
+            return Err("QQ 登录返回了不匹配的账号类型".into());
+        }
+        (
+            qq::parse_tokens(data, fallback),
+            qq::key_deadline(data, now),
+        )
     } else {
-        now + 86_400 * 3
+        (
+            None,
+            now + if expired_in > 0 {
+                expired_in
+            } else {
+                86_400 * 3
+            },
+        )
     };
 
     Ok(Credential {
+        qq_tokens,
         login_type,
         musicid,
         str_musicid: if str_musicid.is_empty() && musicid > 0 {

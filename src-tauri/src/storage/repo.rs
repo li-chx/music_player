@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::api::client::NetworkProxyConfig;
-use crate::api::credential::{Credential, LoginType, StoredCredentialRecord};
+use crate::api::credential::{Credential, LoginType, QqTokens, StoredCredentialRecord};
 use crate::audio::engine::AudioOutputConfig;
 use crate::audio::loudness::{LoudnessNormConfig, DEFAULT_TARGET_LUFS};
 use crate::audio::output::{TrackFadeConfig, DEFAULT_TRACK_FADE_MS};
@@ -182,11 +182,14 @@ pub struct PersistedPreferences {
     pub track_fade: Option<TrackFadeConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CredentialExtra {
     avatar_data_url: Option<String>,
     vip_label: Option<String>,
+    // 与会话原子写入。旧记录没有此字段，旧客户端读取时会忽略此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qq_tokens: Option<QqTokens>,
 }
 
 fn unix_timestamp_secs() -> i64 {
@@ -520,8 +523,13 @@ impl StorageDb {
         let extra = CredentialExtra {
             avatar_data_url: record.avatar_data_url.clone(),
             vip_label: record.vip_label.clone(),
+            qq_tokens: match record.credential.login_type {
+                LoginType::Qq => record.credential.qq_tokens.clone(),
+                LoginType::Wechat => None,
+            },
         };
-        let extra_json = serde_json::to_string(&extra).unwrap_or_else(|_| "{}".to_string());
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|_| "无法保存登录附加信息".to_string())?;
         let login_type_str = match record.credential.login_type {
             LoginType::Wechat => "wechat",
             LoginType::Qq => "qq",
@@ -623,6 +631,7 @@ impl StorageDb {
                             musickey,
                             refresh_key,
                             refresh_idx,
+                            qq_tokens: extra.qq_tokens.filter(|_| login_type_str == "qq"),
                             openid,
                             unionid,
                             encrypt_uin,
@@ -2049,6 +2058,7 @@ mod tests {
                 musickey: "test_key_redacted".into(),
                 refresh_key: "test_refresh_redacted".into(),
                 refresh_idx: "1".into(),
+                qq_tokens: None,
                 openid: "wx_open_1".into(),
                 unionid: "wx_union_1".into(),
                 encrypt_uin: "oW6z7e".into(),
@@ -2074,6 +2084,58 @@ mod tests {
 
         db.clear_credential().unwrap();
         assert!(db.load_credential().unwrap().is_none());
+    }
+
+    #[test]
+    fn qq_tokens_rotate_with_session_and_never_cross_into_wechat() {
+        let db = StorageDb::open_in_memory().unwrap();
+        // 老版本仅保存头像和会员信息。
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO auth_credentials (id, login_type, musicid, extra_json)
+                 VALUES (1, 'qq', 123456, ?1)",
+                [r#"{"avatarDataUrl":"avatar","vipLabel":"vip"}"#],
+            )
+        })
+        .unwrap();
+        let mut record = db.load_credential().unwrap().unwrap();
+        assert!(record.credential.qq_tokens.is_none());
+        record.credential.openid = "fake_openid".into();
+        for generation in 1..=2 {
+            record.credential.musickey = format!("fake_session_{generation}");
+            record.credential.qq_tokens = Some(QqTokens {
+                access_token: format!("fake_access_{generation}"),
+                refresh_token: format!("fake_refresh_{generation}"),
+                expired_at: 1_900_000_000 + generation,
+            });
+            db.save_credential(&record).unwrap();
+            let loaded = db.load_credential().unwrap().unwrap();
+            assert!(loaded.credential.musickey == record.credential.musickey);
+            assert!(loaded.credential.qq_tokens == record.credential.qq_tokens);
+            assert!(loaded.credential.can_refresh());
+            assert_eq!(loaded.avatar_data_url.as_deref(), Some("avatar"));
+            assert_eq!(loaded.vip_label.as_deref(), Some("vip"));
+            let profile = serde_json::to_string(&loaded.to_user_profile()).unwrap();
+            assert!(!profile.contains("fake_"));
+            assert!(!format!("{loaded:?}").contains("fake_"));
+        }
+
+        // 即便旧数据的登录方式错误，微信登录也不取出或保存 QQ 的令牌。
+        db.with_conn(|conn| conn.execute("UPDATE auth_credentials SET login_type = 'wechat'", []))
+            .unwrap();
+        let wechat = db.load_credential().unwrap().unwrap();
+        assert!(wechat.credential.qq_tokens.is_none());
+        record.credential.login_type = LoginType::Wechat;
+        db.save_credential(&record).unwrap();
+        let extra: String = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT extra_json FROM auth_credentials", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert!(!extra.contains("qqTokens"));
+        assert!(!extra.contains("fake_"));
     }
 
     #[test]

@@ -35,6 +35,15 @@ impl LoginType {
     }
 }
 
+/// QQ 互联令牌与音乐会话密钥独立轮换。只允许存储层单独序列化。
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QqTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expired_at: i64,
+}
+
 /// 敏感账号凭证（仅在 Rust 后端内存与本地 SQLite 中持有，严禁暴露给前端或打印明文日志）
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +54,8 @@ pub struct Credential {
     /// 对应字符串类型的 `str_musicid` / Cookie `uin`
     pub str_musicid: String,
     pub musickey: String,
+    #[serde(skip)]
+    pub qq_tokens: Option<QqTokens>,
     pub refresh_key: String,
     pub refresh_idx: String,
     pub openid: String,
@@ -58,7 +69,7 @@ impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credential")
             .field("login_type", &self.login_type)
-            .field("musicid", &self.musicid)
+            .field("musicid", &"[REDACTED]")
             .field("musickey", &"[REDACTED]")
             .field("refresh_key", &"[REDACTED]")
             .field("openid", &"[REDACTED]")
@@ -69,11 +80,31 @@ impl fmt::Debug for Credential {
 
 impl Credential {
     pub fn has_key(&self) -> bool {
-        !self.musickey.trim().is_empty() && (self.musicid > 0 || !self.str_musicid.trim().is_empty())
+        !self.musickey.trim().is_empty()
+            && (self.musicid > 0 || !self.str_musicid.trim().is_empty())
     }
 
     pub fn can_refresh(&self) -> bool {
-        !self.refresh_key.trim().is_empty() && !self.musickey.trim().is_empty()
+        match self.login_type {
+            LoginType::Qq => {
+                self.has_key()
+                    && !self.openid.trim().is_empty()
+                    && self.qq_tokens.as_ref().is_some_and(|t| {
+                        !t.refresh_token.trim().is_empty() && !t.access_token.trim().is_empty()
+                    })
+            }
+            LoginType::Wechat => {
+                !self.refresh_key.trim().is_empty() && !self.musickey.trim().is_empty()
+            }
+        }
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.login_type == other.login_type
+            && self.effective_uin_string() == other.effective_uin_string()
+            && self.musickey == other.musickey
+            && self.qq_tokens == other.qq_tokens
+            && self.expires_at == other.expires_at
     }
 
     pub fn is_near_expiry(&self) -> bool {
@@ -130,6 +161,7 @@ mod tests {
     fn wechat_cookie_header_contains_full_playback_tickets() {
         let cred = Credential {
             login_type: LoginType::Wechat,
+            qq_tokens: None,
             musicid: 1152921504606846976,
             str_musicid: "1152921504606846976".into(),
             musickey: "W_X_MOCK_KEY".into(),

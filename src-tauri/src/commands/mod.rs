@@ -6,7 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::api::auth::{QrAuthManager, QrSessionStartResult};
-use crate::api::client::{NetworkProxyConfig, QqMusicClient};
+use crate::api::client::{NetworkProxyConfig, QqMusicClient, QQ_EXPIRED};
 use crate::api::credential::{LoginType, StoredCredentialRecord};
 use crate::api::library::{
     fetch_album_detail, fetch_playlist_detail, fetch_singer_detail, fetch_track_identity_by_mid,
@@ -19,6 +19,7 @@ use crate::api::radio::{
     PERSONAL_ROAM_RADIO_ID, PERSONAL_ROAM_RADIO_NAME,
 };
 use crate::api::recommend::{fetch_home_recommendations, fetch_roam_tracks, HomeRecommendData};
+use crate::api::renewal_log::{event, Event};
 use crate::api::search::{fetch_hot_search_keys, search_desktop, SearchKind, SearchPageResult};
 use crate::audio::engine::{AudioOutputConfig, AudioPipelineInfo};
 use crate::audio::loudness::LoudnessNormConfig;
@@ -485,7 +486,7 @@ pub async fn online_get_home_recommend(
     if let Some(ref c) = cred {
         if c.is_near_expiry() && c.can_refresh() {
             if let Ok(refreshed) = state
-                .refresh_credential_serialized(api_client.inner(), false)
+                .refresh_credential_serialized(api_client.inner(), false, Some(c))
                 .await
             {
                 cred = Some(refreshed);
@@ -653,7 +654,7 @@ pub async fn radio_refresh_roam(
     let (tracks, consumed_seeds) = match first {
         Ok(res) if res.auth_expired => {
             if let Ok(refreshed) = state
-                .refresh_credential_serialized(api_client.inner(), true)
+                .refresh_credential_serialized(api_client.inner(), true, cred.as_ref())
                 .await
             {
                 cred = Some(refreshed);
@@ -682,7 +683,10 @@ async fn radio_play_station_internal(
     let mut cred = state.current_credential();
     if let Some(ref c) = cred {
         if c.is_near_expiry() && c.can_refresh() {
-            if let Ok(refreshed) = state.refresh_credential_serialized(api_client, false).await {
+            if let Ok(refreshed) = state
+                .refresh_credential_serialized(api_client, false, Some(c))
+                .await
+            {
                 cred = Some(refreshed);
             }
         }
@@ -727,7 +731,10 @@ async fn radio_play_station_internal(
 
     let (tracks, consumed_seeds) = match first {
         Ok(res) if res.auth_expired => {
-            if let Ok(refreshed) = state.refresh_credential_serialized(api_client, true).await {
+            if let Ok(refreshed) = state
+                .refresh_credential_serialized(api_client, true, cred.as_ref())
+                .await
+            {
                 let retry = fetch_radio_tracks(
                     api_client,
                     Some(&refreshed),
@@ -760,6 +767,7 @@ async fn radio_play_station_internal(
 
 #[tauri::command]
 pub async fn online_search(
+    app: AppHandle,
     query: String,
     kind: SearchKind,
     page: u32,
@@ -771,10 +779,21 @@ pub async fn online_search(
     if page <= 1 && !query.trim().is_empty() {
         let _ = storage.push_search_history(&query);
     }
-    let cred = state.current_credential();
+    let mut cred = state.current_credential();
+    if let Some(c) = cred
+        .as_ref()
+        .filter(|c| c.login_type == LoginType::Qq && c.is_near_expiry() && c.can_refresh())
+    {
+        if let Ok(new) = state
+            .refresh_credential_serialized(&api_client, false, Some(c))
+            .await
+        {
+            cred = Some(new);
+        }
+    }
     let liked = state.liked_song_mids_set();
-    search_desktop(
-        api_client.inner(),
+    let result = search_desktop(
+        &api_client,
         cred.as_ref(),
         &query,
         kind,
@@ -782,7 +801,48 @@ pub async fn online_search(
         page_size,
         &liked,
     )
-    .await
+    .await;
+    // QQ 登录失效时搜索可能返回成功码和空列表。先向登录接口核实，避免把无结果当掉线。
+    let Some(c) = cred.as_ref().filter(|c| c.login_type == LoginType::Qq) else {
+        return result;
+    };
+    let suspicious = match &result {
+        Ok(r) => {
+            page <= 1
+                && !query.trim().is_empty()
+                && r.total == 0
+                && r.songs.is_empty()
+                && r.playlists.is_empty()
+                && r.singers.is_empty()
+                && r.albums.is_empty()
+        }
+        Err(e) => e.starts_with("搜索接口返回异常"),
+    };
+    if !suspicious || !matches!(api_client.qq_session_valid(c).await, Ok(false)) {
+        return result;
+    }
+    match state
+        .refresh_credential_serialized(&api_client, true, Some(c))
+        .await
+    {
+        Ok(new) if !new.same_session(c) => {
+            state.emit_state_changed(&app);
+            search_desktop(
+                &api_client,
+                Some(&new),
+                &query,
+                kind,
+                page,
+                page_size,
+                &liked,
+            )
+            .await
+        }
+        _ => {
+            state.notify_expired(c, &app);
+            Err(QQ_EXPIRED.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -1088,7 +1148,10 @@ async fn modify_owned_playlist_song(
     // 凭证过期自动续期一次重试
     if let Err(ref err) = write_res {
         if err.auth_expired && cred.can_refresh() {
-            if let Ok(refreshed) = state.refresh_credential_serialized(api_client, true).await {
+            if let Ok(refreshed) = state
+                .refresh_credential_serialized(api_client, true, Some(&cred))
+                .await
+            {
                 cred = refreshed;
                 write_res = if is_add {
                     playlist_add_songs(api_client, &cred, dir_id, &[identity]).await
@@ -1358,46 +1421,42 @@ pub async fn refresh_or_validate_session(
 
     if (force_refresh || cred.is_near_expiry()) && cred.can_refresh() {
         if let Ok(refreshed) = state
-            .refresh_credential_serialized(api_client, force_refresh)
+            .refresh_credential_serialized(api_client, force_refresh, Some(&cred))
             .await
         {
             cred = refreshed;
         }
     }
 
-    let profile_res = api_client
+    let mut profile = api_client
         .fetch_user_profile(&cred, Some(storage.covers_cache_dir()))
         .await;
-
-    let final_profile = match profile_res {
-        Ok(info) => Ok((cred, info)),
-        Err(first_err) => {
-            if !force_refresh && cred.can_refresh() {
-                match state.refresh_credential_serialized(api_client, true).await {
-                    Ok(refreshed) => match api_client
-                        .fetch_user_profile(&refreshed, Some(storage.covers_cache_dir()))
-                        .await
-                    {
-                        Ok(info) => Ok((refreshed, info)),
-                        Err(e) => Err(e),
-                    },
-                    Err(_) => Err(first_err),
-                }
-            } else {
-                Err(first_err)
-            }
+    if !force_refresh
+        && cred.can_refresh()
+        && profile
+            .as_ref()
+            .is_err_and(|e| cred.login_type == LoginType::Wechat || e == QQ_EXPIRED)
+    {
+        if let Ok(new) = state
+            .refresh_credential_serialized(api_client, true, Some(&cred))
+            .await
+        {
+            cred = new;
+            profile = api_client
+                .fetch_user_profile(&cred, Some(storage.covers_cache_dir()))
+                .await;
         }
-    };
+    }
 
-    match final_profile {
-        Ok((mut valid_cred, info)) => {
-            if valid_cred.encrypt_uin.is_empty() {
+    match profile {
+        Ok(info) => {
+            if cred.encrypt_uin.is_empty() {
                 if let Some(euin) = info.encrypt_uin {
-                    valid_cred.encrypt_uin = euin;
+                    cred.encrypt_uin = euin;
                 }
             }
             let record = StoredCredentialRecord {
-                credential: valid_cred,
+                credential: cred.clone(),
                 nick: info.nick,
                 avatar_url: info.avatar_url,
                 avatar_data_url: info.avatar_data_url,
@@ -1405,11 +1464,24 @@ pub async fn refresh_or_validate_session(
                 is_green_vip: info.is_green_vip,
                 vip_label: info.vip_label,
             };
-            let _ = storage.save_credential(&record);
-            Ok(state.set_authenticated(record, app))
+            let snapshot = state.finish_profile(&cred, record, storage, app)?;
+            if cred.login_type == LoginType::Qq {
+                event(Event::SessionValid, None);
+            }
+            Ok(snapshot)
         }
         Err(err) => {
-            if err.contains("过期") || err.contains("失效") || err.contains("鉴权失败") {
+            if !state
+                .current_credential()
+                .is_some_and(|c| c.same_session(&cred))
+            {
+                return Err("登录账号已变更".into());
+            }
+            if cred.login_type == LoginType::Qq && err == QQ_EXPIRED {
+                state.notify_expired(&cred, app);
+            } else if cred.login_type == LoginType::Wechat
+                && (err.contains("过期") || err.contains("失效") || err.contains("鉴权失败"))
+            {
                 state.clear_authenticated(Some("登录态已过期，请重新扫码登录".to_string()), app);
             } else {
                 state.set_auth_validating(false, app);

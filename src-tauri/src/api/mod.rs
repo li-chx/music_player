@@ -20,5 +20,6 @@ pub mod library;
 pub mod media;
 pub mod radio;
 pub mod recommend;
+pub(crate) mod renewal_log;
 pub mod search;
 pub mod sign;
