@@ -117,6 +117,11 @@ impl MediaControlsHandle {
         self.inner.seeked(position_ms);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lyrics_changed(&self) {
+        self.inner.lyrics_changed();
+    }
+
     pub fn shutdown(&self) {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.inner.shutdown();

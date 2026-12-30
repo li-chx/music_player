@@ -1568,6 +1568,11 @@ impl AppState {
     }
 
     pub fn emit_lyric_changed(&self, app: &AppHandle, doc: Option<&LyricDocument>) {
+        // 切换到托盘后主窗口会被销毁，桌面歌词仍需收到清空和加载完成的通知。
+        #[cfg(target_os = "linux")]
+        if let Some(mc) = app.try_state::<MediaControlsHandle>() {
+            mc.lyrics_changed();
+        }
         if app.get_webview_window("main").is_none() {
             return;
         }

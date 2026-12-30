@@ -14,6 +14,7 @@ use zbus::{
 use super::{existing_cached_cover_path, fnv1a_64, SmtcTrackMeta};
 use crate::{
     core::state::{AppSnapshot, AppState, PlayerStatus},
+    lyric::parser::{LyricDocument, LyricKind},
     platform::window,
     storage::db::StorageDb,
 };
@@ -103,6 +104,7 @@ impl Playback {
 pub(super) struct MprisHandle {
     playback: watch::Sender<Playback>,
     seek: watch::Sender<u64>,
+    lyrics: watch::Sender<()>,
     shutdown: CancellationToken,
 }
 
@@ -124,12 +126,13 @@ impl MprisHandle {
             track,
         });
         let (seek, seeks) = watch::channel(0);
+        let (lyrics, lyric_changes) = watch::channel(());
         let shutdown = CancellationToken::new();
         let cancel = shutdown.clone();
         tauri::async_runtime::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {},
-                result = serve(app, updates, seeks) => {
+                result = serve(app, updates, seeks, lyric_changes) => {
                     if let Err(err) = result {
                         eprintln!("[mpris] desktop media controls unavailable: {err}");
                     }
@@ -139,6 +142,7 @@ impl MprisHandle {
         Self {
             playback,
             seek,
+            lyrics,
             shutdown,
         }
     }
@@ -184,6 +188,11 @@ impl MprisHandle {
         let _ = self.seek.send(position_ms);
     }
 
+    pub(super) fn lyrics_changed(&self) {
+        // 相邻变更可合并。客户端始终读取最新快照，不通过广播传输歌词全文。
+        let _ = self.lyrics.send(());
+    }
+
     pub(super) fn shutdown(&self) {
         self.shutdown.cancel();
     }
@@ -194,10 +203,12 @@ async fn serve(
     app: AppHandle,
     mut updates: watch::Receiver<Playback>,
     mut seeks: watch::Receiver<u64>,
+    mut lyric_changes: watch::Receiver<()>,
 ) -> zbus::Result<()> {
     let mut previous = updates.borrow_and_update().clone();
     let connection = Builder::session()?
         .serve_at(PATH, Root(app.clone()))?
+        .serve_at(PATH, Lyrics(app.clone()))?
         .serve_at(
             PATH,
             Player {
@@ -225,8 +236,67 @@ async fn serve(
                 let position = *seeks.borrow_and_update();
                 Player::seeked(&emitter, micros(position)).await?;
             }
+            result = lyric_changes.changed() => {
+                if result.is_err() { return Ok(()) }
+                if let Err(err) = Lyrics::lyrics_changed(&emitter).await {
+                    eprintln!("[mpris] failed to notify lyrics change: {err}");
+                }
+            }
         }
     }
+}
+
+// 歌词沿用解析器的绝对毫秒时间轴。MPRIS Position / Seeked 仍按规范使用微秒。
+type TimedWord = (u64, u64, String);
+type TimedLine = (u64, u64, String, Vec<TimedWord>);
+
+fn lyric_timeline(
+    track: Option<&str>,
+    doc: Option<LyricDocument>,
+) -> (&'static str, Vec<TimedLine>) {
+    let Some(doc) = doc.filter(|d| Some(d.track_id.as_str()) == track) else {
+        return ("none", Vec::new());
+    };
+    let kind = match doc.kind {
+        LyricKind::Qrc => "qrc",
+        LyricKind::Lrc => "lrc",
+        LyricKind::Plain => return ("plain", Vec::new()),
+        LyricKind::Instrumental => return ("instrumental", Vec::new()),
+    };
+    let lines = doc
+        .lines
+        .into_iter()
+        .map(|line| {
+            let words = line
+                .words
+                .into_iter()
+                .map(|w| (w.start_ms, w.duration_ms, w.text))
+                .collect();
+            (line.start_ms, line.duration_ms, line.text, words)
+        })
+        .collect();
+    (kind, lines)
+}
+
+struct Lyrics(AppHandle);
+
+#[zbus::interface(name = "com.personal.QQMusicLite.Lyrics1")]
+impl Lyrics {
+    // 与 MPRIS 共用同一个不含原始本地路径的曲目标识，只提供定时原文。
+    #[zbus(out_args("track_id", "kind", "lines"))]
+    fn get_current_lyrics(&self) -> (ObjectPath<'static>, &'static str, Vec<TimedLine>) {
+        let state = self.0.state::<AppState>();
+        let track = state.current_track_id();
+        let (kind, lines) = lyric_timeline(track.as_deref(), state.current_lyric());
+        let id = track.as_deref().map(track_path).unwrap_or_else(|| {
+            ObjectPath::from_static_str("/org/mpris/MediaPlayer2/TrackList/NoTrack")
+                .expect("valid MPRIS NoTrack path")
+        });
+        (id, kind, lines)
+    }
+
+    #[zbus(signal)]
+    async fn lyrics_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 struct Root(AppHandle);
@@ -435,6 +505,51 @@ mod tests {
                 cover_path: Some("/tmp/cover 1.jpg".into()),
             }),
         }
+    }
+
+    #[test]
+    fn exports_only_timed_original_words_and_rejects_stale_lyrics() {
+        use crate::lyric::parser::parse_lyric_document;
+        let doc = parse_lyric_document(
+            "current",
+            None,
+            "[1000,900]青い(1000,400)夜(1400,500)",
+            Some("[00:01.00]蓝色的夜"),
+            Some("[00:01.00]aoi yoru"),
+            "test",
+        );
+        assert_eq!(
+            lyric_timeline(Some("next"), Some(doc.clone())),
+            ("none", vec![])
+        );
+        assert_eq!(lyric_timeline(Some("current"), None), ("none", vec![]));
+        let (kind, lines) = lyric_timeline(Some("current"), Some(doc));
+        assert_eq!(kind, "qrc");
+        assert_eq!(
+            lines,
+            vec![(
+                1000,
+                900,
+                "青い夜".into(),
+                vec![(1000, 400, "青い".into()), (1400, 500, "夜".into())]
+            )]
+        );
+    }
+
+    #[test]
+    fn exposes_line_timing_without_inventing_word_times() {
+        use crate::lyric::parser::parse_lyric_document;
+        let timeline = |text| {
+            lyric_timeline(
+                Some("id"),
+                Some(parse_lyric_document("id", None, text, None, None, "test")),
+            )
+        };
+        let (kind, lines) = timeline("[00:01.20]first\n[00:03.50]next");
+        assert_eq!(kind, "lrc");
+        assert_eq!(lines[0], (1200, 2300, "first".into(), vec![]));
+        assert_eq!(timeline("no timestamps"), ("plain", vec![]));
+        assert_eq!(timeline("[00:00.00]纯音乐"), ("instrumental", vec![]));
     }
 
     #[test]
