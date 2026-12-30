@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/Audio-WASAPI%20Shared%20%2F%20Exclusive-1FD67A?style=flat-square" alt="Windows WASAPI" />
   <img src="https://img.shields.io/badge/SQLite-3%20(bundled)-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite 3" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/NixOS-x86__64--linux-5277C3?style=flat-square&logo=nixos&logoColor=white" alt="NixOS x86_64-linux" />
 </p>
 
 <p align="center">
@@ -178,7 +179,40 @@
 
 ---
 
-## 五、 本地开发与生产构建指南（Windows）
+## 五、 在 NixOS 上构建和开发
+
+在启用 Flakes 的 `x86_64-linux` 环境中，从仓库根目录执行以下命令。首次构建会下载工具链和依赖，随后在 Nix 构建沙箱中编译前端、内嵌资源并运行 Rust 单元测试。
+
+```sh
+nix build        # 生成 result/bin/qqmusic-lite 和兼容命令 result/bin/qqmusic
+nix run          # 启动播放器
+nix flake check  # 检查 Flake 输出并构建软件包
+```
+
+开发时使用 `nix develop` 进入包含 Rust、Node.js、GTK、WebKitGTK 和 ALSA 的环境。首次开发或更新 `package-lock.json` 后执行 `npm ci`。
+
+```sh
+nix develop
+npm ci
+npm run tauri dev
+```
+
+软件包直接读取 `src-tauri/Cargo.lock` 和 `package-lock.json`。更新依赖时将对应的锁文件一起提交。新增源码也需先加入 Git，Flake 才能读取。登录数据和本机的音频路由配置留在用户目录。
+
+### 从另一个 Flake 引用
+
+在使用方的 `flake.nix` 中加入以下输入，按需将 URL 换成自己的 Fork。推送源码和 Nix 文件即可使用，无需创建 GitHub Release。
+
+```nix
+inputs.qqmusic-lite = {
+  url = "github:li-chx/music_player/main";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+在使用方的 `outputs` 中绑定 `qqmusic-lite` 输入，用 `qqmusic-lite.packages.x86_64-linux.default` 引用软件包。使用方的 `flake.lock` 固定播放器提交。要升级时，在使用方仓库运行 `nix flake update qqmusic-lite`，验证后提交锁文件。
+
+## 六、 本地开发与生产构建指南（Windows）
 
 ### 1. 环境准备
 - **Rust 工具链**：最新 Stable Rust（需安装 `x86_64-pc-windows-msvc` 目标）
@@ -233,7 +267,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ---
 
-## 六、 开源参考与致谢
+## 七、 开源参考与致谢
 
 本项目在音频引擎分层、桌面交互美学与协议数据结构梳理过程中，受益于以下优秀的开源库与开源项目，在此一并致谢：
 

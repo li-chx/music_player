@@ -43,3 +43,7 @@ release-assets/
 *.ogg
 *.mflac
 *.mgg
+
+# Nix build outputs
+/result
+/result-*
